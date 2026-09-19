@@ -1,0 +1,9 @@
+{
+  "name":"Expence Manager",
+  "short_name":"Expence Manager",
+  "start_url":"/",
+  "display":"standalone",
+  "background_color":"#f7faf7",
+  "theme_color":"#16a34a",
+  "icons":[]
+}
