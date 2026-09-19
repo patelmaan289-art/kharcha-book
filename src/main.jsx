@@ -2,6 +2,9 @@ import React,{useEffect,useMemo,useState} from "react";
 import {createRoot} from "react-dom/client";
 import * as Icons from "lucide-react";
 import {PieChart,Pie,Cell,Tooltip,ResponsiveContainer,BarChart,Bar,XAxis,YAxis,CartesianGrid,Legend} from "recharts";
+import {Capacitor} from "@capacitor/core";
+import {App as CapApp} from "@capacitor/app";
+import {StatusBar,Style} from "@capacitor/status-bar";
 import "./styles.css";
 
 const KEY="expence-manager-data-v1";
@@ -23,8 +26,28 @@ function App(){
  const [data,setData]=useState(initial),[page,setPage]=useState("dashboard"),[toast,setToast]=useState("");
  const [editing,setEditing]=useState(null),[query,setQuery]=useState(""),[filter,setFilter]=useState("all"),[month,setMonth]=useState(today().slice(0,7));
  useEffect(()=>{localStorage.setItem(KEY,JSON.stringify(data))},[data]);
- useEffect(()=>{document.documentElement.classList.toggle("dark",data.settings.dark)},[data.settings.dark]);
- useEffect(()=>{if("serviceWorker"in navigator) navigator.serviceWorker.register("/sw.js").catch(()=>{})},[]);
+ useEffect(()=>{
+   document.documentElement.classList.toggle("dark",data.settings.dark);
+   if(Capacitor.isNativePlatform()){
+     StatusBar.setStyle({style:data.settings.dark?Style.Dark:Style.Light}).catch(()=>{});
+     StatusBar.setBackgroundColor({color:data.settings.dark?"#111711":"#ffffff"}).catch(()=>{});
+   }
+ },[data.settings.dark]);
+ useEffect(()=>{
+   if(Capacitor.isNativePlatform()){
+     const listener=CapApp.addListener("backButton",({canGoBack})=>{
+       if(editing){
+         setEditing(null);
+       }else if(page!=="dashboard"){
+         setPage("dashboard");
+       }else{
+         CapApp.exitApp();
+       }
+     });
+     return ()=>{listener.then(h=>h.remove()).catch(()=>{})};
+   }
+ },[page,editing]);
+ useEffect(()=>{if(!Capacitor.isNativePlatform()&&"serviceWorker"in navigator) navigator.serviceWorker.register("/sw.js").catch(()=>{})},[]);
  useEffect(()=>{if(toast){const t=setTimeout(()=>setToast(""),2200);return()=>clearTimeout(t)}},[toast]);
  const tx=data.transactions;
  const income=tx.filter(x=>x.type==="income").reduce((s,x)=>s+Number(x.amount),0);

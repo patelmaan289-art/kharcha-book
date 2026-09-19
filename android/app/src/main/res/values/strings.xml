@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Vault Expense</string>
+    <string name="title_activity_main">Vault Expense</string>
+    <string name="package_name">com.vault.expense</string>
+    <string name="custom_url_scheme">com.vault.expense</string>
+</resources>
