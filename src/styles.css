@@ -332,35 +332,48 @@ main {
 }
 
 header {
-  height: 80px;
+  height: 72px;
   background: rgba(255, 255, 255, 0.92);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid #e5ebe5;
-  padding: 0 32px;
+  padding: 0 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   position: sticky;
   top: 0;
   z-index: 4;
 }
 
+header > div:first-of-type {
+  min-width: 0;
+  flex: 1;
+}
+
 header h1 {
   margin: 0;
-  font-size: 21px;
+  font-size: 20px;
   font-weight: 800;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 header p {
   margin: 2px 0 0;
   color: #7b857b;
-  font-size: 12px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .header-actions {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-shrink: 0;
 }
 
 .offline {
@@ -556,7 +569,18 @@ header p {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
+}
+
+.cardhead > div:first-child {
+  min-width: 0;
+  flex: 1;
+}
+
+.cardhead button,
+.cardhead a {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .card h3 {
@@ -569,6 +593,11 @@ header p {
   color: #087f5b;
   font-size: 12.5px;
   font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .textbtn:hover {

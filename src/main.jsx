@@ -18,6 +18,7 @@ import { Capacitor } from "@capacitor/core";
 import { App as CapApp } from "@capacitor/app";
 import { StatusBar, Style } from "@capacitor/status-bar";
 import { Share } from "@capacitor/share";
+import { Filesystem, Directory, Encoding } from "@capacitor/filesystem";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import "./styles.css";
@@ -1070,54 +1071,110 @@ function App() {
     notify("Application reset successfully.");
   };
 
-  // Export JSON Backup (Versioned & Complete)
-  const exportJSON = () => {
-    const backupData = {
-      app: APP_NAME,
-      backupVersion: 1,
-      exportedAt: new Date().toISOString(),
-      appVersion: APP_VERSION,
-      user: data.user,
-      transactions: data.transactions,
-      categories: data.categories,
-      budgets: data.budgets,
-      goals: data.goals,
-      savings: data.savings,
-      debts: data.debts,
-      recurring: data.recurring,
-      settings: data.settings
-    };
-    const b = new Blob([JSON.stringify(backupData, null, 2)], { type: "application/json" });
-    downloadBlob(b, `kharcha-book-backup-${today()}.json`);
-    setData(d => ({
-      ...d,
-      settings: { ...d.settings, lastBackup: today() }
-    }));
-    notify("Kharcha Book Backup exported");
+  // Export JSON Backup (Versioned, Native Android Filesystem & Share Sheet support)
+  const exportJSON = async () => {
+    try {
+      const backupData = {
+        app: APP_NAME,
+        backupVersion: 1,
+        exportedAt: new Date().toISOString(),
+        appVersion: APP_VERSION,
+        user: data.user,
+        transactions: data.transactions,
+        categories: data.categories,
+        budgets: data.budgets,
+        goals: data.goals,
+        savings: data.savings,
+        debts: data.debts,
+        recurring: data.recurring,
+        settings: data.settings
+      };
+      const filename = `Kharcha-Book-Backup-${today()}.json`;
+      const jsonString = JSON.stringify(backupData, null, 2);
+
+      if (Capacitor.isNativePlatform()) {
+        await Filesystem.writeFile({
+          path: filename,
+          data: jsonString,
+          directory: Directory.Cache,
+          encoding: Encoding.UTF8,
+          recursive: true
+        });
+        const fileResult = await Filesystem.getUri({
+          path: filename,
+          directory: Directory.Cache
+        });
+        await Share.share({
+          title: filename,
+          text: `Kharcha Book Backup (${today()})`,
+          url: fileResult.uri,
+          dialogTitle: "Save / Share Kharcha Book Backup"
+        });
+      } else {
+        const b = new Blob([jsonString], { type: "application/json" });
+        downloadBlob(b, filename);
+      }
+
+      setData(d => ({
+        ...d,
+        settings: { ...d.settings, lastBackup: today() }
+      }));
+      notify("Kharcha Book Backup exported!");
+    } catch (err) {
+      console.error("Backup export error:", err);
+      notify("Failed to export backup. Please try again.");
+    }
   };
 
-  // Export CSV
-  const exportCSV = () => {
-    const rows = [
-      ["Date", "Time", "Type", "Amount", "Category", "Payment Method", "Description", "Notes", "Has Receipt"],
-      ...tx.map(x => [
-        x.date,
-        x.time || "",
-        x.type,
-        x.amount,
-        x.category,
-        x.method,
-        x.description || "",
-        x.notes || "",
-        x.receipt ? "Yes" : "No"
-      ])
-    ];
-    const b = new Blob(
-      [rows.map(r => r.map(v => `"${String(v ?? "").replaceAll('"', '""')}"`).join(",")).join("\n")],
-      { type: "text/csv" }
-    );
-    downloadBlob(b, `kharcha-book-${today()}.csv`);
-    notify("CSV exported");
+  // Export CSV (Native Android Filesystem & Share Sheet support)
+  const exportCSV = async () => {
+    try {
+      const rows = [
+        ["Date", "Time", "Type", "Amount", "Category", "Payment Method", "Description", "Notes", "Has Receipt"],
+        ...tx.map(x => [
+          x.date,
+          x.time || "",
+          x.type,
+          x.amount,
+          x.category,
+          x.method,
+          x.description || "",
+          x.notes || "",
+          x.receipt ? "Yes" : "No"
+        ])
+      ];
+      const csvBody = rows.map(r => r.map(v => `"${String(v ?? "").replaceAll('"', '""')}"`).join(",")).join("\n");
+      // Add UTF-8 BOM so Excel/Google Sheets correctly render Indian Rupee symbols and special characters
+      const csvContent = "\uFEFF" + csvBody;
+      const filename = `Kharcha-Book-Transactions-${today().slice(0, 7)}.csv`;
+
+      if (Capacitor.isNativePlatform()) {
+        await Filesystem.writeFile({
+          path: filename,
+          data: csvContent,
+          directory: Directory.Cache,
+          encoding: Encoding.UTF8,
+          recursive: true
+        });
+        const fileResult = await Filesystem.getUri({
+          path: filename,
+          directory: Directory.Cache
+        });
+        await Share.share({
+          title: filename,
+          text: `Kharcha Book Transactions (${today().slice(0, 7)})`,
+          url: fileResult.uri,
+          dialogTitle: "Save / Share Transactions CSV"
+        });
+      } else {
+        const b = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+        downloadBlob(b, filename);
+      }
+      notify("CSV exported successfully!");
+    } catch (err) {
+      console.error("CSV export error:", err);
+      notify("Failed to export CSV. Please try again.");
+    }
   };
 
   const filtered = tx
@@ -2155,7 +2212,7 @@ function Field({ label, children }) {
 // ----------------------------------------------------
 function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
   const [selectedMonth, setSelectedMonth] = useState(today().slice(0, 7));
-  const [generatedResult, setGeneratedResult] = useState(null); // { doc, blobUrl, filename, monthName, income, expense, savings }
+  const [generatedResult, setGeneratedResult] = useState(null); // { doc, blobUrl, nativeUri, filename, monthName, income, expense, savings }
 
   // Filter transactions for chosen month
   const monthTransactions = useMemo(() => {
@@ -2179,14 +2236,40 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
         logoBase64
       });
 
-      const blob = doc.output("blob");
-      const blobUrl = URL.createObjectURL(blob);
       const filename = getPDFFilename(selectedMonth);
       const monthName = getMonthYearLabel(selectedMonth);
+      let nativeUri = null;
+      let blobUrl = null;
+
+      if (Capacitor.isNativePlatform()) {
+        try {
+          const base64Data = doc.output("datauristring").split(",")[1];
+          await Filesystem.writeFile({
+            path: filename,
+            data: base64Data,
+            directory: Directory.Cache,
+            recursive: true
+          });
+          const uriResult = await Filesystem.getUri({
+            path: filename,
+            directory: Directory.Cache
+          });
+          nativeUri = uriResult.uri;
+        } catch (fsErr) {
+          console.error("Filesystem save error:", fsErr);
+        }
+      }
+
+      // Also create web blobUrl for browser testing
+      try {
+        const blob = doc.output("blob");
+        blobUrl = URL.createObjectURL(blob);
+      } catch {}
 
       setGeneratedResult({
         doc,
         blobUrl,
+        nativeUri,
         filename,
         monthName,
         income: monthIncome,
@@ -2198,17 +2281,64 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
       notify(`PDF Report for ${monthName} generated!`);
     } catch (err) {
       console.error("PDF generation failed:", err);
-      alert("Unable to generate report. Please try again.");
+      alert("Unable to generate PDF report. Please try again. Your financial data has not been changed.");
     }
   };
 
-  const handleDownload = () => {
+  const handlePreview = async () => {
     if (!generatedResult) return;
     try {
-      generatedResult.doc.save(generatedResult.filename);
-      notify("PDF Report downloaded!");
+      if (Capacitor.isNativePlatform() && generatedResult.nativeUri) {
+        await Share.share({
+          title: generatedResult.filename,
+          url: generatedResult.nativeUri,
+          dialogTitle: "Preview / Open PDF Report"
+        });
+      } else if (generatedResult.blobUrl) {
+        window.open(generatedResult.blobUrl, "_blank");
+      } else {
+        handleDownload();
+      }
+    } catch (e) {
+      console.warn("Preview share fallback:", e);
+      handleDownload();
+    }
+  };
+
+  const handleDownload = async () => {
+    if (!generatedResult) return;
+    try {
+      if (Capacitor.isNativePlatform()) {
+        let uriToShare = generatedResult.nativeUri;
+        if (!uriToShare) {
+          const base64Data = generatedResult.doc.output("datauristring").split(",")[1];
+          await Filesystem.writeFile({
+            path: generatedResult.filename,
+            data: base64Data,
+            directory: Directory.Cache,
+            recursive: true
+          });
+          const uriResult = await Filesystem.getUri({
+            path: generatedResult.filename,
+            directory: Directory.Cache
+          });
+          uriToShare = uriResult.uri;
+        }
+
+        await Share.share({
+          title: generatedResult.filename,
+          text: `Kharcha Book Monthly Financial Report (${generatedResult.monthName})`,
+          url: uriToShare,
+          dialogTitle: "Save / Share Report PDF"
+        });
+        notify("PDF Report ready to save/share!");
+      } else {
+        generatedResult.doc.save(generatedResult.filename);
+        notify("PDF Report downloaded!");
+      }
     } catch {
       downloadBlob(new Blob([generatedResult.doc.output("arraybuffer")], { type: "application/pdf" }), generatedResult.filename);
+      notify("PDF Report downloaded!");
     }
   };
 
@@ -2218,9 +2348,26 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
       const summaryText = `📊 ${APP_NAME} Report (${generatedResult.monthName}) for ${userName}\n• Total Income: ${money(generatedResult.income)}\n• Total Expense: ${money(generatedResult.expense)}\n• Net Savings: ${money(generatedResult.savings)}\n\nGenerated with ${APP_NAME} Offline App.`;
 
       if (Capacitor.isNativePlatform()) {
+        let uriToShare = generatedResult.nativeUri;
+        if (!uriToShare) {
+          const base64Data = generatedResult.doc.output("datauristring").split(",")[1];
+          await Filesystem.writeFile({
+            path: generatedResult.filename,
+            data: base64Data,
+            directory: Directory.Cache,
+            recursive: true
+          });
+          const uriResult = await Filesystem.getUri({
+            path: generatedResult.filename,
+            directory: Directory.Cache
+          });
+          uriToShare = uriResult.uri;
+        }
+
         await Share.share({
           title: `${APP_NAME} - ${generatedResult.monthName}`,
           text: summaryText,
+          url: uriToShare,
           dialogTitle: "Share Monthly Report"
         });
       } else if (navigator.share) {
@@ -2295,18 +2442,17 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
             </div>
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px", marginTop: "20px" }}>
-              <a
-                href={generatedResult.blobUrl}
-                target="_blank"
-                rel="noreferrer"
+              <button
+                type="button"
                 className="secondary"
-                style={{ textDecoration: "none", display: "flex", alignItems: "center", justifyContent: "center", gap: "6px", minHeight: "46px" }}
+                onClick={handlePreview}
+                style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "6px", minHeight: "46px" }}
               >
                 <Icons.Eye size={18} /> Preview PDF
-              </a>
+              </button>
 
               <button className="primary" onClick={handleDownload} style={{ minHeight: "46px" }}>
-                <Icons.Download size={18} /> Download PDF
+                <Icons.Download size={18} /> Download / Save
               </button>
             </div>
 
@@ -2696,7 +2842,7 @@ function Goals({ data, setData, notify, money }) {
           </div>
           <button
             className="primary"
-            style={{ fontSize: "13px", padding: "8px 14px", minHeight: "38px", display: "inline-flex", alignItems: "center", gap: "6px" }}
+            style={{ fontSize: "13px", padding: "8px 14px", minHeight: "38px", display: "inline-flex", alignItems: "center", gap: "6px", whiteSpace: "nowrap", flexShrink: 0, minWidth: "max-content" }}
             onClick={() => setShowAddGoalModal(true)}
           >
             <Icons.Plus size={16} /> New Goal
@@ -3720,7 +3866,7 @@ function Settings({ data, setData, exportJSON, exportCSV, onShowRestorePreview, 
           </button>
           <label className="button">
             <Icons.Upload size={16} /> Import Backup
-            <input ref={fileInputRef} type="file" accept=".json" onChange={importFile} />
+            <input ref={fileInputRef} type="file" accept=".json,application/json,text/plain,*/*" onChange={importFile} />
           </label>
           <button onClick={exportCSV}>
             <Icons.FileSpreadsheet size={16} /> Export CSV
