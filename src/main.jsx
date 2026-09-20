@@ -17,11 +17,13 @@ import {
 import { Capacitor } from "@capacitor/core";
 import { App as CapApp } from "@capacitor/app";
 import { StatusBar, Style } from "@capacitor/status-bar";
+import { Share } from "@capacitor/share";
+import jsPDF from "jspdf";
+import autoTable from "jspdf-autotable";
 import "./styles.css";
 
 const APP_VERSION = "2.0.0";
-const GITHUB_REPO = "patelmaan289-art/vault-expense";
-const KEY = "expence-manager-data-v1";
+const STORAGE_KEY = "expence-manager-data-v1";
 
 const DEFAULT_EXPENSE_CATS = [
   { name: "Food", color: "#f97316", type: "expense" },
@@ -49,14 +51,14 @@ const DEFAULT_INCOME_CATS = [
 ];
 
 const CURRENCIES = [
-  { code: "INR", symbol: "₹", name: "Indian Rupee (INR)", locale: "en-IN" },
-  { code: "USD", symbol: "$", name: "US Dollar (USD)", locale: "en-US" },
-  { code: "EUR", symbol: "€", name: "Euro (EUR)", locale: "de-DE" },
-  { code: "GBP", symbol: "£", name: "British Pound (GBP)", locale: "en-GB" },
+  { code: "INR", symbol: "₹", name: "Indian Rupee (₹)", locale: "en-IN" },
+  { code: "USD", symbol: "$", name: "US Dollar ($)", locale: "en-US" },
+  { code: "EUR", symbol: "€", name: "Euro (€)", locale: "de-DE" },
+  { code: "GBP", symbol: "£", name: "British Pound (£)", locale: "en-GB" },
   { code: "AED", symbol: "AED", name: "UAE Dirham (AED)", locale: "ar-AE" },
-  { code: "JPY", symbol: "¥", name: "Japanese Yen (JPY)", locale: "ja-JP" },
-  { code: "CAD", symbol: "CA$", name: "Canadian Dollar (CAD)", locale: "en-CA" },
-  { code: "AUD", symbol: "A$", name: "Australian Dollar (AUD)", locale: "en-AU" }
+  { code: "JPY", symbol: "¥", name: "Japanese Yen (¥)", locale: "ja-JP" },
+  { code: "CAD", symbol: "CA$", name: "Canadian Dollar (CA$)", locale: "en-CA" },
+  { code: "AUD", symbol: "A$", name: "Australian Dollar (A$)", locale: "en-AU" }
 ];
 
 const methods = ["Cash", "UPI", "Credit Card", "Debit Card", "Bank Transfer", "Net Banking", "Other"];
@@ -77,46 +79,65 @@ function formatCurrency(n, currencyCode = "INR") {
   }
 }
 
-const seed = () => [
-  { id: uid(), type: "income", amount: 12000, category: "Pocket Money", date: today(), time: "09:00", method: "UPI", description: "Monthly allowance", notes: "", sample: true },
-  { id: uid(), type: "expense", amount: 350, category: "Food", date: today(), time: "13:10", method: "UPI", description: "Lunch with friends", notes: "Dominos", sample: true },
-  { id: uid(), type: "expense", amount: 200, category: "Travel", date: today(), time: "18:20", method: "Cash", description: "Auto fare", notes: "", sample: true },
-  { id: uid(), type: "expense", amount: 1200, category: "Shopping", date: today(), time: "16:00", method: "Debit Card", description: "T-shirt", notes: "Weekend sale", sample: true },
-  { id: uid(), type: "expense", amount: 800, category: "Bills", date: today(), time: "10:30", method: "UPI", description: "Electricity", notes: "Monthly bill", sample: true }
-];
-
-function loadData() {
-  try {
-    const raw = localStorage.getItem(KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed) return null;
-
-    // Migrate old category structure if strings
-    let cats = parsed.categories;
-    if (!Array.isArray(cats) || typeof cats[0] === "string") {
-      cats = [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS];
-    }
-
-    return {
-      transactions: parsed.transactions || seed(),
-      categories: cats,
-      budgets: parsed.budgets || [],
-      goals: parsed.goals || [],
-      debts: parsed.debts || [],
-      recurring: parsed.recurring || [],
-      settings: {
-        dark: false,
-        currency: "INR",
-        ...parsed.settings
-      }
-    };
-  } catch {
-    return null;
-  }
+function getInitials(name) {
+  if (!name || typeof name !== "string") return "MP";
+  const parts = name.trim().split(" ").filter(Boolean);
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
-// Image compression helper for receipt upload
+// ----------------------------------------------------
+// STORAGE SERVICE & ABSTRACTION
+// ----------------------------------------------------
+const storageService = {
+  load() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed) return null;
+
+      // Ensure categories migration
+      let cats = parsed.categories;
+      if (!Array.isArray(cats) || typeof cats[0] === "string") {
+        cats = [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS];
+      }
+
+      return {
+        user: parsed.user || { name: "", role: "Administrator", onboarded: false },
+        transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+        categories: cats,
+        budgets: Array.isArray(parsed.budgets) ? parsed.budgets : [],
+        goals: Array.isArray(parsed.goals) ? parsed.goals : [],
+        debts: Array.isArray(parsed.debts) ? parsed.debts : [],
+        recurring: Array.isArray(parsed.recurring) ? parsed.recurring : [],
+        settings: {
+          dark: false,
+          currency: "INR",
+          appLock: false,
+          lastBackup: null,
+          ...(parsed.settings || {})
+        }
+      };
+    } catch {
+      return null;
+    }
+  },
+  save(data) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    } catch (e) {
+      console.error("Storage error:", e);
+    }
+  },
+  clear() {
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {}
+  }
+};
+
+// Image compressor for lightweight receipt storage
 function compressImage(file, maxWidth = 900, maxHeight = 900, quality = 0.7) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -149,21 +170,19 @@ function compressImage(file, maxWidth = 900, maxHeight = 900, quality = 0.7) {
   });
 }
 
+// ----------------------------------------------------
+// MAIN APP COMPONENT
+// ----------------------------------------------------
 function App() {
-  const initial = loadData() || {
-    transactions: seed(),
+  const initial = storageService.load() || {
+    user: { name: "", role: "Administrator", onboarded: false },
+    transactions: [], // ZERO SAMPLE TRANSACTIONS ON FRESH INSTALL
     categories: [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS],
     budgets: [],
     goals: [],
-    debts: [
-      { id: uid(), person: "Rahul Sharma", type: "lent", amount: 1500, dueDate: today(), notes: "Dinner split", settled: false },
-      { id: uid(), person: "Aman Verma", type: "borrowed", amount: 500, dueDate: today(), notes: "Book purchase", settled: false }
-    ],
-    recurring: [
-      { id: uid(), name: "Netflix Subscription", amount: 499, frequency: "Monthly", startDate: today(), category: "Entertainment" },
-      { id: uid(), name: "Wi-Fi Fiber", amount: 799, frequency: "Monthly", startDate: today(), category: "Bills" }
-    ],
-    settings: { dark: false, currency: "INR" }
+    debts: [],
+    recurring: [],
+    settings: { dark: false, currency: "INR", appLock: false, lastBackup: null }
   };
 
   const [data, setData] = useState(initial);
@@ -171,17 +190,21 @@ function App() {
   const [toast, setToast] = useState("");
   const [editing, setEditing] = useState(null);
   const [selectedReceipt, setSelectedReceipt] = useState(null);
-  const [showWhatsNew, setShowWhatsNew] = useState(false);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [showEditProfile, setShowEditProfile] = useState(false);
+  const [showAddQuickModal, setShowAddQuickModal] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [month, setMonth] = useState(today().slice(0, 7));
 
   const cur = data.settings?.currency || "INR";
   const money = n => formatCurrency(n, cur);
+  const userName = data.user?.name || "Maan Patel";
+  const userInitials = getInitials(userName);
 
   // Sync to local storage
   useEffect(() => {
-    localStorage.setItem(KEY, JSON.stringify(data));
+    storageService.save(data);
   }, [data]);
 
   // Dark mode & status bar
@@ -193,7 +216,7 @@ function App() {
     }
   }, [data.settings.dark]);
 
-  // Back button handling on Android
+  // Native Android back button handler
   useEffect(() => {
     if (Capacitor.isNativePlatform()) {
       const listener = CapApp.addListener("backButton", () => {
@@ -201,8 +224,12 @@ function App() {
           setSelectedReceipt(null);
         } else if (editing) {
           setEditing(null);
-        } else if (showWhatsNew) {
-          setShowWhatsNew(false);
+        } else if (showMoreMenu) {
+          setShowMoreMenu(false);
+        } else if (showAddQuickModal) {
+          setShowAddQuickModal(false);
+        } else if (showEditProfile) {
+          setShowEditProfile(false);
         } else if (page !== "dashboard") {
           setPage("dashboard");
         } else {
@@ -213,14 +240,7 @@ function App() {
         listener.then(h => h.remove()).catch(() => {});
       };
     }
-  }, [page, editing, selectedReceipt, showWhatsNew]);
-
-  // Service worker registration
-  useEffect(() => {
-    if (!Capacitor.isNativePlatform() && "serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {});
-    }
-  }, []);
+  }, [page, editing, selectedReceipt, showMoreMenu, showAddQuickModal, showEditProfile]);
 
   const notify = text => setToast(text);
   useEffect(() => {
@@ -230,6 +250,21 @@ function App() {
     }
   }, [toast]);
 
+  // Complete Onboarding
+  const handleCompleteOnboarding = name => {
+    const finalName = name.trim() || "Maan Patel";
+    setData(d => ({
+      ...d,
+      user: {
+        name: finalName,
+        role: "Administrator",
+        onboarded: true,
+        createdAt: today()
+      }
+    }));
+    notify(`Welcome, ${finalName}!`);
+  };
+
   // Calculations
   const tx = data.transactions || [];
   const income = tx.filter(x => x.type === "income").reduce((s, x) => s + Number(x.amount), 0);
@@ -237,7 +272,6 @@ function App() {
   const balance = income - expense;
 
   const monthTx = tx.filter(x => x.date && x.date.startsWith(month));
-  const mExpense = monthTx.filter(x => x.type === "expense").reduce((s, x) => s + Number(x.amount), 0);
 
   // Debts calculation
   const debts = data.debts || [];
@@ -257,10 +291,11 @@ function App() {
       .filter(b => b.percent >= 80);
   }, [data.budgets, monthTx]);
 
-  // Action Handlers
+  // Transaction Actions
   const addTx = t => {
     setData(d => ({ ...d, transactions: [{ ...t, id: uid() }, ...(d.transactions || [])] }));
     notify(t.type === "expense" ? "Expense added" : "Income added");
+    setShowAddQuickModal(false);
     setPage("transactions");
   };
 
@@ -280,31 +315,53 @@ function App() {
     }
   };
 
-  const resetAll = () => {
-    if (confirm("⚠️ This will permanently erase all local financial data, debts, and settings.")) {
-      localStorage.removeItem(KEY);
-      location.reload();
+  // Reset Application
+  const resetApplication = () => {
+    if (confirm("⚠️ Are you sure you want to RESET the entire application? All transactions, budgets, goals, and profile data will be permanently cleared.")) {
+      storageService.clear();
+      setData({
+        user: { name: "", role: "Administrator", onboarded: false },
+        transactions: [],
+        categories: [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS],
+        budgets: [],
+        goals: [],
+        debts: [],
+        recurring: [],
+        settings: { dark: false, currency: "INR", appLock: false, lastBackup: null }
+      });
+      setPage("dashboard");
     }
   };
 
+  // Export JSON Backup
   const exportJSON = () => {
-    const b = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-    downloadFile(b, `expense-manager-backup-${today()}.json`);
+    const backupData = {
+      ...data,
+      exportedAt: new Date().toISOString(),
+      appVersion: APP_VERSION
+    };
+    const b = new Blob([JSON.stringify(backupData, null, 2)], { type: "application/json" });
+    downloadBlob(b, `expence-manager-backup-${today()}.json`);
+    setData(d => ({
+      ...d,
+      settings: { ...d.settings, lastBackup: today() }
+    }));
     notify("Backup JSON exported");
   };
 
+  // Export CSV
   const exportCSV = () => {
     const rows = [
-      ["Type", "Amount", "Category", "Date", "Time", "Payment Method", "Description", "Notes", "Has Receipt"],
+      ["Date", "Time", "Type", "Amount", "Category", "Payment Method", "Description", "Notes", "Has Receipt"],
       ...tx.map(x => [
+        x.date,
+        x.time || "",
         x.type,
         x.amount,
         x.category,
-        x.date,
-        x.time,
         x.method,
-        x.description,
-        x.notes,
+        x.description || "",
+        x.notes || "",
         x.receipt ? "Yes" : "No"
       ])
     ];
@@ -312,13 +369,13 @@ function App() {
       [rows.map(r => r.map(v => `"${String(v ?? "").replaceAll('"', '""')}"`).join(",")).join("\n")],
       { type: "text/csv" }
     );
-    downloadFile(b, `transactions-${today()}.csv`);
+    downloadBlob(b, `transactions-${today()}.csv`);
     notify("CSV exported");
   };
 
   const filtered = tx
     .filter(x => {
-      const matchQuery = (x.category + " " + (x.description || "") + " " + (x.notes || ""))
+      const matchQuery = (x.category + " " + (x.description || "") + " " + (x.notes || "") + " " + (x.method || "") + " " + x.amount)
         .toLowerCase()
         .includes(query.toLowerCase());
       const matchType = filter === "all" || x.type === filter;
@@ -331,16 +388,21 @@ function App() {
     ["transactions", "Transactions", Icons.Receipt],
     ["addExpense", "Add Expense", Icons.PlusCircle],
     ["addIncome", "Add Income", Icons.CircleDollarSign],
+    ["reports", "📄 Reports", Icons.FileText],
     ["analytics", "Analytics", Icons.BarChart3],
-    ["reports", "PDF Statements", Icons.FileText],
-    ["budgets", "Budgets & Limits", Icons.Target],
-    ["debts", "Debts & Khata", Icons.Handshake],
+    ["budgets", "Budgets", Icons.Target],
+    ["debts", "Debts (Khata)", Icons.Handshake],
     ["recurring", "Subscriptions", Icons.RefreshCw],
     ["categories", "Categories", Icons.Tags],
     ["goals", "Savings Goals", Icons.Trophy],
-    ["calendar", "Calendar View", Icons.CalendarDays],
-    ["settings", "Settings & App", Icons.Settings]
+    ["calendar", "Calendar", Icons.CalendarDays],
+    ["settings", "Settings", Icons.Settings]
   ];
+
+  // If user hasn't completed first-launch onboarding, show onboarding screen
+  if (!data.user?.onboarded) {
+    return <OnboardingScreen onComplete={handleCompleteOnboarding} />;
+  }
 
   return (
     <div className="app">
@@ -352,22 +414,21 @@ function App() {
           </div>
           <div>
             <div style={{ display: "flex", alignItems: "center" }}>
-              <b>Expense Vault</b>
-              <span className="brand-badge">v{APP_VERSION}</span>
+              <b>Expence Manager</b>
             </div>
-            <small>Local & Private Finance</small>
+            <small>Track your money.</small>
           </div>
         </div>
 
-        <div className="admin-card">
-          <div className="avatar">MP</div>
+        <div className="admin-card" onClick={() => setShowEditProfile(true)} style={{ cursor: "pointer" }}>
+          <div className="avatar">{userInitials}</div>
           <div>
-            <b>Maan Patel</b>
-            <small>Owner & Administrator</small>
+            <b>{userName}</b>
+            <small>Administrator</small>
           </div>
         </div>
 
-        <div className="nav-section-title">Menu</div>
+        <div className="nav-section-title">Navigation</div>
         <nav>
           {navItems.map(([id, label, I]) => (
             <button className={page === id ? "active" : ""} onClick={() => setPage(id)} key={id}>
@@ -379,14 +440,8 @@ function App() {
 
         <div className="sidefoot">
           <div>
-            <span className="dot" /> Offline Mode
+            <span className="dot" /> Offline • Local data
           </div>
-          <button
-            onClick={() => setShowWhatsNew(true)}
-            style={{ fontSize: "11px", color: "#087f5b", fontWeight: 700 }}
-          >
-            What's New?
-          </button>
         </div>
       </aside>
 
@@ -398,17 +453,17 @@ function App() {
           </button>
           <div>
             <h1>{getPageTitle(page)}</h1>
-            <p>100% On-device secure financial tracker</p>
+            <p>Your data stays on this device.</p>
           </div>
-          <div className="admin-badge">
-            <span className="avatar small">MP</span>
+          <div className="admin-badge" onClick={() => setShowEditProfile(true)} style={{ cursor: "pointer" }}>
+            <span className="avatar small">{userInitials}</span>
             <span>
-              <b>Maan Patel</b>
+              <b>{userName}</b>
               <small>Admin</small>
             </span>
           </div>
           <div className="header-actions">
-            <span className="offline">● Offline Data</span>
+            <span className="offline">● Offline</span>
             <button
               className="iconbtn"
               title="Toggle Theme"
@@ -428,11 +483,11 @@ function App() {
                 <div>
                   <b>Budget Alert: {budgetAlerts[0].category} reached {budgetAlerts[0].percent}%</b>
                   <small>
-                    Spent {money(budgetAlerts[0].spent)} of {money(budgetAlerts[0].amount)} monthly limit.
+                    Spent {money(budgetAlerts[0].spent)} of {money(budgetAlerts[0].amount)} limit.
                   </small>
                 </div>
               </div>
-              <button className="primary" style={{ padding: "6px 12px", fontSize: "12px" }} onClick={() => setPage("budgets")}>
+              <button className="primary" style={{ padding: "6px 14px", fontSize: "12px", minHeight: "36px" }} onClick={() => setPage("budgets")}>
                 View Budgets
               </button>
             </div>
@@ -445,6 +500,8 @@ function App() {
               expense={expense}
               tx={tx}
               monthTx={monthTx}
+              month={month}
+              setMonth={setMonth}
               totalLent={totalLent}
               totalBorrowed={totalBorrowed}
               money={money}
@@ -465,6 +522,7 @@ function App() {
               del={deleteTx}
               money={money}
               onViewReceipt={setSelectedReceipt}
+              setPage={setPage}
             />
           )}
 
@@ -477,9 +535,18 @@ function App() {
             />
           )}
 
-          {page === "analytics" && <Analytics tx={tx} month={month} setMonth={setMonth} money={money} />}
+          {page === "reports" && (
+            <ReportsView
+              tx={tx}
+              data={data}
+              money={money}
+              currencyCode={cur}
+              userName={userName}
+              notify={notify}
+            />
+          )}
 
-          {page === "reports" && <ReportsView tx={tx} money={money} currencyCode={cur} categories={data.categories} />}
+          {page === "analytics" && <Analytics tx={tx} month={month} setMonth={setMonth} money={money} />}
 
           {page === "debts" && <DebtsView debts={debts} setData={setData} money={money} notify={notify} />}
 
@@ -493,7 +560,7 @@ function App() {
           )}
 
           {page === "budgets" && (
-            <Budgets data={data} setData={setData} notify={notify} money={money} month={month} />
+            <Budgets data={data} setData={setData} notify={notify} money={money} month={month} setMonth={setMonth} />
           )}
 
           {page === "goals" && <Goals data={data} setData={setData} notify={notify} money={money} />}
@@ -510,30 +577,125 @@ function App() {
               setData={setData}
               exportJSON={exportJSON}
               exportCSV={exportCSV}
-              reset={resetAll}
+              reset={resetApplication}
               notify={notify}
-              onOpenWhatsNew={() => setShowWhatsNew(true)}
+              onEditProfile={() => setShowEditProfile(true)}
             />
           )}
         </section>
       </main>
 
-      {/* Mobile Bottom Navigation */}
+      {/* Mobile 5-Tab Navigation Bar with Center Add Button */}
       <div className="mobile-nav">
-        {[
-          ["dashboard", Icons.Home, "Home"],
-          ["transactions", Icons.Receipt, "Ledger"],
-          ["addExpense", Icons.PlusCircle, "Add"],
-          ["debts", Icons.Handshake, "Khata"],
-          ["reports", Icons.FileText, "Report"],
-          ["settings", Icons.Settings, "Settings"]
-        ].map(([id, I, label]) => (
-          <button onClick={() => setPage(id)} className={page === id ? "active" : ""} key={id}>
-            <I size={20} />
-            <span>{label}</span>
-          </button>
-        ))}
+        <button onClick={() => setPage("dashboard")} className={page === "dashboard" ? "active" : ""}>
+          <Icons.Home size={20} />
+          <span>Home</span>
+        </button>
+
+        <button onClick={() => setPage("transactions")} className={page === "transactions" ? "active" : ""}>
+          <Icons.Receipt size={20} />
+          <span>Transactions</span>
+        </button>
+
+        <button className="mobile-nav-add-btn" onClick={() => setShowAddQuickModal(true)} title="Add Transaction">
+          <Icons.Plus size={24} />
+        </button>
+
+        <button onClick={() => setPage("reports")} className={page === "reports" ? "active" : ""}>
+          <Icons.FileText size={20} />
+          <span>Reports</span>
+        </button>
+
+        <button onClick={() => setShowMoreMenu(true)} className={["budgets", "debts", "recurring", "categories", "goals", "settings"].includes(page) ? "active" : ""}>
+          <Icons.Menu size={20} />
+          <span>More</span>
+        </button>
       </div>
+
+      {/* Quick Add Modal on Mobile */}
+      {showAddQuickModal && (
+        <Modal onClose={() => setShowAddQuickModal(false)} title="Record Transaction">
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "14px", padding: "10px 0" }}>
+            <button
+              className="primary"
+              style={{ minHeight: "60px", fontSize: "16px", display: "flex", flexDirection: "column", gap: "4px" }}
+              onClick={() => {
+                setShowAddQuickModal(false);
+                setPage("addExpense");
+              }}
+            >
+              <Icons.PlusCircle size={22} />
+              <span>+ Add Expense</span>
+            </button>
+            <button
+              className="secondary"
+              style={{ minHeight: "60px", fontSize: "16px", display: "flex", flexDirection: "column", gap: "4px", background: "#e5f7f0", color: "#087f5b" }}
+              onClick={() => {
+                setShowAddQuickModal(false);
+                setPage("addIncome");
+              }}
+            >
+              <Icons.CircleDollarSign size={22} />
+              <span>+ Add Income</span>
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {/* Mobile "More" Menu Modal */}
+      {showMoreMenu && (
+        <Modal onClose={() => setShowMoreMenu(false)} title="Features & Tools">
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px", padding: "10px 0" }}>
+            {[
+              ["budgets", "Monthly Budgets", Icons.Target],
+              ["debts", "Debts (Khata)", Icons.Handshake],
+              ["recurring", "Subscriptions", Icons.RefreshCw],
+              ["analytics", "Analytics Charts", Icons.BarChart3],
+              ["categories", "Custom Categories", Icons.Tags],
+              ["goals", "Savings Goals", Icons.Trophy],
+              ["calendar", "Calendar View", Icons.CalendarDays],
+              ["settings", "Settings & Backup", Icons.Settings]
+            ].map(([id, label, I]) => (
+              <button
+                key={id}
+                className="secondary"
+                style={{
+                  padding: "16px 12px",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  gap: "8px",
+                  borderRadius: "14px",
+                  textAlign: "center"
+                }}
+                onClick={() => {
+                  setPage(id);
+                  setShowMoreMenu(false);
+                }}
+              >
+                <I size={22} color="#0f9f6e" />
+                <span style={{ fontSize: "12.5px" }}>{label}</span>
+              </button>
+            ))}
+          </div>
+        </Modal>
+      )}
+
+      {/* Edit Profile / Administrator Name Modal */}
+      {showEditProfile && (
+        <EditProfileModal
+          currentName={userName}
+          onSave={newName => {
+            setData(d => ({
+              ...d,
+              user: { ...d.user, name: newName }
+            }));
+            setShowEditProfile(false);
+            notify("Name updated successfully");
+          }}
+          onClose={() => setShowEditProfile(false)}
+        />
+      )}
 
       {/* Edit Transaction Modal */}
       {editing && (
@@ -550,100 +712,23 @@ function App() {
 
       {/* Receipt Image Zoom Modal */}
       {selectedReceipt && (
-        <Modal onClose={() => setSelectedReceipt(null)} title="Receipt Image">
+        <Modal onClose={() => setSelectedReceipt(null)} title="Receipt / Bill Photo">
           <div className="image-modal-content">
             <img src={selectedReceipt} alt="Receipt preview" />
-            <div style={{ marginTop: "14px", display: "flex", gap: "10px", justifyContent: "center" }}>
+            <div style={{ marginTop: "16px", display: "flex", gap: "10px", justifyContent: "center" }}>
               <a
                 href={selectedReceipt}
                 download={`receipt-${Date.now()}.jpg`}
                 className="primary"
                 style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: "6px" }}
               >
-                <Icons.Download size={16} /> Download Image
+                <Icons.Download size={16} /> Download Photo
               </a>
               <button className="secondary" onClick={() => setSelectedReceipt(null)}>
                 Close
               </button>
             </div>
           </div>
-        </Modal>
-      )}
-
-      {/* What's New v2.0 Modal */}
-      {showWhatsNew && (
-        <Modal onClose={() => setShowWhatsNew(false)} title={`🎉 What's New in v${APP_VERSION} Update`}>
-          <div className="version-banner">
-            <div>
-              <b>Expense Vault v{APP_VERSION} Feature Release</b>
-              <small>Explore the new professional financial tools added in this update.</small>
-            </div>
-            <Icons.Sparkles color="#087f5b" size={24} />
-          </div>
-          <div className="whats-new-list">
-            <div className="whats-new-item">
-              <div className="whats-new-icon">
-                <Icons.Camera size={18} />
-              </div>
-              <div>
-                <b>Receipt Attachments & Viewer</b>
-                <p>Attach photo receipts directly to expenses with instant zoom & download.</p>
-              </div>
-            </div>
-
-            <div className="whats-new-item">
-              <div className="whats-new-icon">
-                <Icons.Handshake size={18} />
-              </div>
-              <div>
-                <b>Debts & Khata Tracker</b>
-                <p>Track money lent to friends and borrowed from others with due dates and settlement status.</p>
-              </div>
-            </div>
-
-            <div className="whats-new-item">
-              <div className="whats-new-icon">
-                <Icons.FileText size={18} />
-              </div>
-              <div>
-                <b>Printable PDF Statements & Reports</b>
-                <p>Generate itemized financial statement summaries ready to print or save as PDF.</p>
-              </div>
-            </div>
-
-            <div className="whats-new-item">
-              <div className="whats-new-icon">
-                <Icons.Tags size={18} />
-              </div>
-              <div>
-                <b>Custom Categories Manager</b>
-                <p>Create and customize your own expense & income categories with personalized color tags.</p>
-              </div>
-            </div>
-
-            <div className="whats-new-item">
-              <div className="whats-new-icon">
-                <Icons.Globe size={18} />
-              </div>
-              <div>
-                <b>Multi-Currency Switcher</b>
-                <p>Support for ₹ (INR), $ (USD), € (EUR), £ (GBP), AED, JPY, CAD, AUD formatting across all screens.</p>
-              </div>
-            </div>
-
-            <div className="whats-new-item">
-              <div className="whats-new-icon">
-                <Icons.AlertTriangle size={18} />
-              </div>
-              <div>
-                <b>Smart Budget Alerts & 1-Click Bill Payments</b>
-                <p>Proactive warnings when approaching budget limits and quick-log recurring bills.</p>
-              </div>
-            </div>
-          </div>
-          <button className="primary big" onClick={() => setShowWhatsNew(false)}>
-            Got it, Let's Go!
-          </button>
         </Modal>
       )}
 
@@ -656,23 +741,23 @@ function App() {
 function getPageTitle(p) {
   const titles = {
     dashboard: "Dashboard",
-    transactions: "Transactions Ledger",
-    addExpense: "Add New Expense",
-    addIncome: "Add New Income",
-    analytics: "Financial Analytics",
-    reports: "PDF Statements & Reports",
-    budgets: "Monthly Budgets",
-    debts: "Debts & Khata Tracker",
-    recurring: "Recurring & Subscriptions",
-    categories: "Custom Categories",
+    transactions: "Transactions",
+    addExpense: "Add Expense",
+    addIncome: "Add Income",
+    reports: "Financial Reports",
+    analytics: "Analytics",
+    budgets: "Budgets",
+    debts: "Debts & Khata",
+    recurring: "Recurring",
+    categories: "Categories",
     goals: "Savings Goals",
-    calendar: "Calendar Ledger",
-    settings: "Settings & Profile"
+    calendar: "Calendar",
+    settings: "Settings"
   };
-  return titles[p] || "Expense Vault";
+  return titles[p] || "Expence Manager";
 }
 
-function downloadFile(blob, name) {
+function downloadBlob(blob, name) {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = name;
@@ -685,22 +770,113 @@ function Card({ children, className = "" }) {
 }
 
 // ----------------------------------------------------
+// FIRST LAUNCH ONBOARDING SCREEN
+// ----------------------------------------------------
+function OnboardingScreen({ onComplete }) {
+  const [name, setName] = useState("");
+
+  const handleSubmit = e => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    onComplete(name.trim());
+  };
+
+  return (
+    <div className="onboarding-overlay">
+      <div className="onboarding-card">
+        <div className="onboarding-logo">
+          <Icons.Wallet size={38} />
+        </div>
+        <h1>Welcome to Expence Manager</h1>
+        <p>Track your money. Control your future.</p>
+
+        <form onSubmit={handleSubmit} className="onboarding-form">
+          <label>Enter your name</label>
+          <input
+            autoFocus
+            type="text"
+            placeholder="e.g. Maan Patel"
+            value={name}
+            onChange={e => setName(e.target.value)}
+            required
+          />
+          <button className="onboarding-btn" type="submit">
+            Continue <Icons.ArrowRight size={18} />
+          </button>
+        </form>
+
+        <span className="onboarding-privacy">
+          🔒 100% Offline • Your financial data stays on this device.
+        </span>
+      </div>
+    </div>
+  );
+}
+
+// ----------------------------------------------------
+// EDIT PROFILE MODAL
+// ----------------------------------------------------
+function EditProfileModal({ currentName, onSave, onClose }) {
+  const [name, setName] = useState(currentName);
+
+  const handleSubmit = e => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    onSave(name.trim());
+  };
+
+  return (
+    <Modal onClose={onClose} title="Administrator Profile">
+      <form onSubmit={handleSubmit} className="form">
+        <Field label="Administrator / Device Owner Name">
+          <input
+            autoFocus
+            type="text"
+            value={name}
+            onChange={e => setName(e.target.value)}
+            required
+          />
+        </Field>
+        <div style={{ marginTop: "14px", display: "flex", gap: "10px", justifyContent: "flex-end" }}>
+          <button type="button" className="secondary" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="primary">
+            Save Name
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+// ----------------------------------------------------
 // DASHBOARD VIEW
 // ----------------------------------------------------
-function Dashboard({ balance, income, expense, tx, monthTx, totalLent, totalBorrowed, money, setPage, onViewReceipt }) {
+function Dashboard({ balance, income, expense, tx, monthTx, month, setMonth, totalLent, totalBorrowed, money, setPage, onViewReceipt }) {
   const cat = Object.entries(
     monthTx
       .filter(x => x.type === "expense")
       .reduce((a, x) => ((a[x.category] = (a[x.category] || 0) + Number(x.amount)), a), {})
   ).sort((a, b) => b[1] - a[1]);
 
+  const hasTransactions = tx.length > 0;
+
   return (
     <>
+      {/* Month Selector on Dashboard */}
+      <div className="monthpick" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <label style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <span>Month:</span>
+          <input type="month" value={month} onChange={e => setMonth(e.target.value)} />
+        </label>
+      </div>
+
       <div className="hero">
         <div>
-          <span>Total Net Balance</span>
+          <span>Total Balance</span>
           <strong>{money(balance)}</strong>
-          <p>Available balance across all recorded transactions</p>
+          <p>Available balance from local transactions</p>
         </div>
         <div className="wallet">
           <Icons.WalletCards size={34} color="#fff" />
@@ -710,10 +886,10 @@ function Dashboard({ balance, income, expense, tx, monthTx, totalLent, totalBorr
       <div className="stats">
         <Stat title="Total Income" value={money(income)} icon={Icons.ArrowDownLeft} kind="income" />
         <Stat title="Total Expense" value={money(expense)} icon={Icons.ArrowUpRight} kind="expense" />
-        <Stat title="Net Savings" value={money(income - expense)} icon={Icons.PiggyBank} kind="save" />
+        <Stat title="Savings" value={money(income - expense)} icon={Icons.PiggyBank} kind="save" />
       </div>
 
-      {/* Debts summary pill if any */}
+      {/* Debts indicator if any */}
       {(totalLent > 0 || totalBorrowed > 0) && (
         <div className="grid2" style={{ marginBottom: "18px" }}>
           <Card className="stat">
@@ -745,66 +921,88 @@ function Dashboard({ balance, income, expense, tx, monthTx, totalLent, totalBorr
 
       <div className="quick">
         <button onClick={() => setPage("addExpense")}>
-          <Icons.PlusCircle size={17} /> Add Expense
+          <Icons.PlusCircle size={18} /> Add Expense
         </button>
         <button onClick={() => setPage("addIncome")}>
-          <Icons.CircleDollarSign size={17} /> Add Income
+          <Icons.CircleDollarSign size={18} /> Add Income
         </button>
-        <button onClick={() => setPage("debts")}>
-          <Icons.Handshake size={17} /> Khata / Debts
+        <button onClick={() => setPage("transactions")}>
+          <Icons.Receipt size={18} /> Transactions
         </button>
         <button onClick={() => setPage("reports")}>
-          <Icons.Printer size={17} /> PDF Statement
+          <Icons.FileText size={18} /> Reports
         </button>
       </div>
 
-      <div className="grid2">
-        <Card>
-          <div className="cardhead">
-            <h3>This Month Spending by Category</h3>
-            <button className="textbtn" onClick={() => setPage("analytics")}>
-              Analytics
-            </button>
-          </div>
-          {cat.slice(0, 5).map(([k, v]) => (
-            <div className="progress-row" key={k}>
-              <div>
-                <span>{k}</span>
-                <b>{money(v)}</b>
-              </div>
-              <div className="bar">
-                <i style={{ width: `${Math.min(100, (v / (cat[0]?.[1] || 1)) * 100)}%` }} />
-              </div>
+      {/* If No Transactions on fresh install, show dedicated friendly empty state */}
+      {!hasTransactions ? (
+        <Card style={{ padding: "40px 20px", textAlign: "center" }}>
+          <div className="empty">
+            <Icons.Inbox size={48} />
+            <b style={{ fontSize: "18px" }}>No transactions yet</b>
+            <small>
+              Start tracking your money by adding your first expense or income.
+            </small>
+            <div className="empty-actions">
+              <button className="primary" onClick={() => setPage("addExpense")}>
+                + Add Expense
+              </button>
+              <button className="secondary" onClick={() => setPage("addIncome")}>
+                + Add Income
+              </button>
             </div>
-          ))}
-          {!cat.length && <Empty text="No expenses recorded this month." />}
-        </Card>
-
-        <Card>
-          <div className="cardhead">
-            <h3>Recent Transactions</h3>
-            <button className="textbtn" onClick={() => setPage("transactions")}>
-              See All
-            </button>
           </div>
-          {tx.slice(0, 5).map(x => (
-            <TxRow x={x} key={x.id} money={money} onViewReceipt={onViewReceipt} />
-          ))}
-          {!tx.length && <Empty text="No recent transactions." />}
         </Card>
-      </div>
+      ) : (
+        <>
+          <div className="grid2">
+            <Card>
+              <div className="cardhead">
+                <h3>Spending by category ({month})</h3>
+                <button className="textbtn" onClick={() => setPage("analytics")}>
+                  View analytics
+                </button>
+              </div>
+              {cat.slice(0, 6).map(([k, v]) => (
+                <div className="progress-row" key={k}>
+                  <div>
+                    <span>{k}</span>
+                    <b>{money(v)}</b>
+                  </div>
+                  <div className="bar">
+                    <i style={{ width: `${Math.min(100, (v / (cat[0]?.[1] || 1)) * 100)}%` }} />
+                  </div>
+                </div>
+              ))}
+              {!cat.length && <Empty text="No expenses this month yet." />}
+            </Card>
 
-      <div className="insight">
-        <Icons.Sparkles size={22} />
-        <div>
-          <b>Financial Insight</b>
-          <p>
-            {cat.length
-              ? `Your highest expenditure this month is in ${cat[0][0]} totaling ${money(cat[0][1])}.`
-              : "Start recording daily transactions to reveal smart spending patterns."}
-          </p>
-        </div>
-      </div>
+            <Card>
+              <div className="cardhead">
+                <h3>Recent transactions</h3>
+                <button className="textbtn" onClick={() => setPage("transactions")}>
+                  See all
+                </button>
+              </div>
+              {tx.slice(0, 5).map(x => (
+                <TxRow x={x} key={x.id} money={money} onViewReceipt={onViewReceipt} />
+              ))}
+            </Card>
+          </div>
+
+          <div className="insight">
+            <Icons.Sparkles size={22} />
+            <div>
+              <b>Smart insight</b>
+              <p>
+                {cat.length
+                  ? `Your highest spending category this month is ${cat[0][0]} at ${money(cat[0][1])}.`
+                  : "Start adding expenses to unlock spending insights."}
+              </p>
+            </div>
+          </div>
+        </>
+      )}
     </>
   );
 }
@@ -861,13 +1059,12 @@ function TxRow({ x, money, onClick, onViewReceipt }) {
 // ----------------------------------------------------
 // TRANSACTIONS LEDGER VIEW
 // ----------------------------------------------------
-function Transactions({ items, query, setQuery, filter, setFilter, categories, edit, del, money, onViewReceipt }) {
+function Transactions({ items, query, setQuery, filter, setFilter, categories, edit, del, money, onViewReceipt, setPage }) {
   const [category, setCategory] = useState("all");
   const [method, setMethod] = useState("all");
   const [sort, setSort] = useState("newest");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
-  const [onlyReceipts, setOnlyReceipts] = useState(false);
 
   const catNames = [...new Set(categories.map(c => (typeof c === "string" ? c : c.name)))].sort();
   const methodList = methods;
@@ -878,8 +1075,7 @@ function Transactions({ items, query, setQuery, filter, setFilter, categories, e
         (category === "all" || x.category === category) &&
         (method === "all" || x.method === method) &&
         (!from || x.date >= from) &&
-        (!to || x.date <= to) &&
-        (!onlyReceipts || Boolean(x.receipt))
+        (!to || x.date <= to)
     )
     .sort((a, b) => {
       if (sort === "highest") return Number(b.amount) - Number(a.amount);
@@ -892,8 +1088,8 @@ function Transactions({ items, query, setQuery, filter, setFilter, categories, e
     <Card>
       <div className="filter-title">
         <div>
-          <h3>Transaction History</h3>
-          <small>Search, filter, inspect receipts and manage records.</small>
+          <h3>Find transactions</h3>
+          <small>Search, filter and sort your local records.</small>
         </div>
         <button
           className="clearfilters"
@@ -905,10 +1101,9 @@ function Transactions({ items, query, setQuery, filter, setFilter, categories, e
             setSort("newest");
             setFrom("");
             setTo("");
-            setOnlyReceipts(false);
           }}
         >
-          Reset Filters
+          Clear all
         </button>
       </div>
 
@@ -917,18 +1112,18 @@ function Transactions({ items, query, setQuery, filter, setFilter, categories, e
           <Icons.Search />
           <input
             aria-label="Search transactions"
-            placeholder="Search category, description, note..."
+            placeholder="Search name, category, notes, amount..."
             value={query}
             onChange={e => setQuery(e.target.value)}
           />
         </div>
         <select value={filter} onChange={e => setFilter(e.target.value)}>
-          <option value="all">All Types</option>
-          <option value="expense">Expenses Only</option>
-          <option value="income">Income Only</option>
+          <option value="all">All types</option>
+          <option value="expense">Expenses</option>
+          <option value="income">Income</option>
         </select>
         <select value={category} onChange={e => setCategory(e.target.value)}>
-          <option value="all">All Categories</option>
+          <option value="all">All categories</option>
           {catNames.map(c => (
             <option key={c}>{c}</option>
           ))}
@@ -937,24 +1132,24 @@ function Transactions({ items, query, setQuery, filter, setFilter, categories, e
 
       <div className="advanced-filters">
         <select value={method} onChange={e => setMethod(e.target.value)}>
-          <option value="all">All Payment Methods</option>
+          <option value="all">All payment methods</option>
           {methodList.map(m => (
             <option key={m}>{m}</option>
           ))}
         </select>
         <label>
-          From Date
+          From
           <input type="date" value={from} onChange={e => setFrom(e.target.value)} />
         </label>
         <label>
-          To Date
+          To
           <input type="date" value={to} onChange={e => setTo(e.target.value)} />
         </label>
         <select value={sort} onChange={e => setSort(e.target.value)}>
-          <option value="newest">Newest First</option>
-          <option value="oldest">Oldest First</option>
-          <option value="highest">Highest Amount</option>
-          <option value="lowest">Lowest Amount</option>
+          <option value="newest">Newest first</option>
+          <option value="oldest">Oldest first</option>
+          <option value="highest">Highest amount</option>
+          <option value="lowest">Lowest amount</option>
         </select>
       </div>
 
@@ -964,13 +1159,6 @@ function Transactions({ items, query, setQuery, filter, setFilter, categories, e
             {f === "all" ? "All" : f === "expense" ? "Expenses" : "Income"}
           </button>
         ))}
-        <button
-          className={onlyReceipts ? "chip active" : "chip"}
-          onClick={() => setOnlyReceipts(!onlyReceipts)}
-          style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}
-        >
-          <Icons.Paperclip size={12} /> With Receipts Only
-        </button>
       </div>
 
       {filtered.length ? (
@@ -981,31 +1169,40 @@ function Transactions({ items, query, setQuery, filter, setFilter, categories, e
                 src={x.receipt}
                 alt="receipt"
                 className="receipt-thumb-mini"
-                title="Click to view full receipt"
+                title="Click to view receipt"
                 onClick={() => onViewReceipt(x.receipt)}
                 style={{ marginRight: "10px" }}
               />
             )}
             <TxRow x={x} money={money} onViewReceipt={onViewReceipt} />
             <div className="rowactions">
-              <button aria-label="Edit" title="Edit" onClick={() => edit(x)}>
-                <Icons.Pencil size={15} />
+              <button aria-label="Edit transaction" title="Edit" onClick={() => edit(x)}>
+                <Icons.Pencil size={16} />
               </button>
-              <button aria-label="Delete" title="Delete" onClick={() => del(x.id)}>
-                <Icons.Trash2 size={15} />
+              <button aria-label="Delete transaction" title="Delete" onClick={() => del(x.id)}>
+                <Icons.Trash2 size={16} />
               </button>
             </div>
           </div>
         ))
       ) : (
-        <Empty text="No transactions match your current filters." />
+        <div className="empty">
+          <Icons.Inbox />
+          <b>No transactions match your filters.</b>
+          <small>Try clearing your filters or record a new transaction.</small>
+          <div className="empty-actions">
+            <button className="primary" onClick={() => setPage("addExpense")}>
+              + Add Expense
+            </button>
+          </div>
+        </div>
       )}
     </Card>
   );
 }
 
 // ----------------------------------------------------
-// TRANSACTION FORM (WITH RECEIPT UPLOADER)
+// TRANSACTION FORM
 // ----------------------------------------------------
 function TransactionForm({ type, onSave, categories, initial, currencySymbol = "₹" }) {
   const catOptions = useMemo(() => {
@@ -1020,7 +1217,7 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
   const [f, setF] = useState(
     initial || {
       amount: "",
-      category: catOptions[0] || "Other",
+      category: type === "expense" ? (catOptions[0] || "Other") : "Salary",
       date: today(),
       time: new Date().toTimeString().slice(0, 5),
       method: "UPI",
@@ -1056,12 +1253,13 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
     <Card>
       <form onSubmit={submit} className="form">
         <div className="amountbox">
-          <label>Transaction Amount</label>
+          <label>Amount</label>
           <div>
             <span>{currencySymbol}</span>
             <input
               autoFocus
               type="number"
+              inputMode="decimal"
               min="1"
               step="any"
               placeholder="0"
@@ -1073,7 +1271,7 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
         </div>
 
         <div className="formgrid">
-          <Field label="Category / Head">
+          <Field label="Category / Source">
             <select value={f.category} onChange={e => set("category", e.target.value)}>
               {catOptions.map(c => (
                 <option key={c}>{c}</option>
@@ -1081,7 +1279,7 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
             </select>
           </Field>
 
-          <Field label="Payment Method">
+          <Field label="Payment method">
             <select value={f.method} onChange={e => set("method", e.target.value)}>
               {methods.map(m => (
                 <option key={m}>{m}</option>
@@ -1089,7 +1287,7 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
             </select>
           </Field>
 
-          <Field label="Transaction Date">
+          <Field label="Date">
             <input type="date" value={f.date} onChange={e => set("date", e.target.value)} required />
           </Field>
 
@@ -1097,19 +1295,19 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
             <input type="time" value={f.time} onChange={e => set("time", e.target.value)} />
           </Field>
 
-          <Field label="Description / Payee">
-            <input placeholder="e.g. Starbucks, Amazon, Salary" value={f.description} onChange={e => set("description", e.target.value)} />
+          <Field label="Description">
+            <input placeholder="Optional (e.g. Lunch, Grocery, Client Pay)" value={f.description} onChange={e => set("description", e.target.value)} />
           </Field>
 
-          <Field label="Notes / Tag">
-            <input placeholder="Optional extra details" value={f.notes} onChange={e => set("notes", e.target.value)} />
+          <Field label="Notes">
+            <input placeholder="Optional extra notes" value={f.notes} onChange={e => set("notes", e.target.value)} />
           </Field>
         </div>
 
-        {/* Receipt Attachment Upload */}
+        {/* Receipt Attachment */}
         <div style={{ marginTop: "16px" }}>
-          <span style={{ display: "block", fontSize: "12px", fontWeight: 700, marginBottom: "6px", color: "#556055" }}>
-            Receipt / Bill Photo
+          <span style={{ display: "block", fontSize: "12.5px", fontWeight: 700, marginBottom: "6px", color: "#4b554b" }}>
+            Attach Receipt / Bill (Optional)
           </span>
           {f.receipt ? (
             <div className="receipt-preview-wrapper">
@@ -1126,8 +1324,8 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
           ) : (
             <div className="receipt-upload-area" onClick={() => fileInputRef.current?.click()}>
               <Icons.Camera size={24} color="#0f9f6e" />
-              <div style={{ fontSize: "12.5px", fontWeight: 600 }}>Click to attach receipt photo</div>
-              <div style={{ fontSize: "10.5px", color: "#7b857b" }}>JPEG, PNG, WebP supported</div>
+              <div style={{ fontSize: "13px", fontWeight: 600 }}>Tap to attach receipt photo</div>
+              <div style={{ fontSize: "11px", color: "#7b857b" }}>Stores locally on device (no cloud)</div>
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1141,7 +1339,7 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
 
         {type === "expense" && (
           <div className="toggleline">
-            <span>Mark as recurring expense</span>
+            <span>Recurring expense</span>
             <input type="checkbox" checked={!!f.recurring} onChange={e => set("recurring", e.target.checked)} />
             {f.recurring && (
               <select value={f.frequency} onChange={e => set("frequency", e.target.value)}>
@@ -1172,7 +1370,738 @@ function Field({ label, children }) {
 }
 
 // ----------------------------------------------------
-// DEBTS & KHATA TRACKER (LENT & BORROWED)
+// OFFLINE MONTHLY PDF FINANCIAL REPORTS
+// ----------------------------------------------------
+function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
+  const [selectedMonth, setSelectedMonth] = useState(today().slice(0, 7));
+
+  // Filter transactions for chosen month
+  const monthTransactions = useMemo(() => {
+    return tx.filter(x => x.date && x.date.startsWith(selectedMonth));
+  }, [tx, selectedMonth]);
+
+  const monthIncome = monthTransactions.filter(x => x.type === "income").reduce((s, x) => s + Number(x.amount), 0);
+  const monthExpense = monthTransactions.filter(x => x.type === "expense").reduce((s, x) => s + Number(x.amount), 0);
+  const monthSavings = monthIncome - monthExpense;
+  const savingsRate = monthIncome > 0 ? Math.max(0, ((monthSavings / monthIncome) * 100)).toFixed(1) : "0.0";
+
+  // Category breakdown
+  const categoryBreakdown = useMemo(() => {
+    const map = {};
+    monthTransactions
+      .filter(x => x.type === "expense")
+      .forEach(x => {
+        map[x.category] = (map[x.category] || 0) + Number(x.amount);
+      });
+    return Object.entries(map).sort((a, b) => b[1] - a[1]);
+  }, [monthTransactions]);
+
+  // Insights
+  const highestSpendingCat = categoryBreakdown.length ? categoryBreakdown[0] : null;
+  const expensesList = monthTransactions.filter(x => x.type === "expense");
+  const highestSingleExpense = expensesList.length ? Math.max(...expensesList.map(x => Number(x.amount))) : 0;
+  const daysInMonth = new Date(Number(selectedMonth.slice(0, 4)), Number(selectedMonth.slice(5, 7)), 0).getDate() || 30;
+  const avgDailyExpense = Math.round(monthExpense / daysInMonth);
+
+  // Month budgets for report
+  const monthBudgets = (data.budgets || []).filter(b => b.month === selectedMonth || !b.month);
+
+  // Formatted Month Name
+  const formattedMonthName = useMemo(() => {
+    try {
+      const [year, m] = selectedMonth.split("-");
+      const d = new Date(Number(year), Number(m) - 1, 1);
+      return d.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+    } catch {
+      return selectedMonth;
+    }
+  }, [selectedMonth]);
+
+  // Client-Side Offline jsPDF Generator
+  const generatePDFDoc = () => {
+    const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+    const curSymbol = CURRENCIES.find(c => c.code === currencyCode)?.symbol || "₹";
+
+    // 1. Header Banner
+    doc.setFillColor(15, 159, 110);
+    doc.rect(0, 0, 210, 28, "F");
+
+    doc.setTextColor(255, 255, 255);
+    doc.setFontSize(18);
+    doc.setFont("helvetica", "bold");
+    doc.text("EXPENCE MANAGER", 14, 12);
+
+    doc.setFontSize(10);
+    doc.setFont("helvetica", "normal");
+    doc.text("Personal Finance Report", 14, 18);
+
+    doc.setFontSize(9);
+    doc.text(`Generated on: ${today()}`, 196, 18, { align: "right" });
+
+    // 2. Report Details
+    doc.setTextColor(50, 50, 50);
+    doc.setFontSize(11);
+    doc.setFont("helvetica", "bold");
+    doc.text("Report Details", 14, 38);
+
+    doc.setFontSize(10);
+    doc.setFont("helvetica", "normal");
+    doc.text(`Prepared for: ${userName} (Administrator)`, 14, 45);
+    doc.text(`Report Period: ${formattedMonthName}`, 14, 51);
+    doc.text(`Currency: ${currencyCode} (${curSymbol})`, 14, 57);
+
+    // 3. Monthly Summary Table
+    autoTable(doc, {
+      startY: 63,
+      head: [["Total Income", "Total Expense", "Net Savings", "Savings Rate"]],
+      body: [[
+        `${curSymbol} ${monthIncome.toLocaleString()}`,
+        `${curSymbol} ${monthExpense.toLocaleString()}`,
+        `${curSymbol} ${monthSavings.toLocaleString()}`,
+        `${savingsRate}%`
+      ]],
+      theme: "grid",
+      headStyles: { fillColor: [15, 159, 110], textColor: 255, fontStyle: "bold" },
+      styles: { halign: "center", fontSize: 10, cellPadding: 4 }
+    });
+
+    let currentY = doc.lastAutoTable.finalY + 10;
+
+    // 4. Monthly Insights
+    doc.setFontSize(11);
+    doc.setFont("helvetica", "bold");
+    doc.text("Monthly Insights", 14, currentY);
+    currentY += 6;
+
+    const insightsBody = [
+      ["Highest Spending Category", highestSpendingCat ? `${highestSpendingCat[0]} (${curSymbol} ${highestSpendingCat[1].toLocaleString()})` : "N/A"],
+      ["Highest Single Expense", highestSingleExpense > 0 ? `${curSymbol} ${highestSingleExpense.toLocaleString()}` : "N/A"],
+      ["Average Daily Expense", `${curSymbol} ${avgDailyExpense.toLocaleString()}/day`],
+      ["Total Transactions", `${monthTransactions.length} records`]
+    ];
+
+    autoTable(doc, {
+      startY: currentY,
+      body: insightsBody,
+      theme: "plain",
+      styles: { fontSize: 9, cellPadding: 2.5 },
+      columnStyles: { 0: { fontStyle: "bold", width: 60 } }
+    });
+
+    currentY = doc.lastAutoTable.finalY + 8;
+
+    // 5. Category Breakdown
+    if (categoryBreakdown.length > 0) {
+      doc.setFontSize(11);
+      doc.setFont("helvetica", "bold");
+      doc.text("Expense by Category", 14, currentY);
+      currentY += 4;
+
+      const catBody = categoryBreakdown.map(([catName, amt]) => [
+        catName,
+        `${curSymbol} ${amt.toLocaleString()}`,
+        `${Math.round((amt / (monthExpense || 1)) * 100)}%`
+      ]);
+
+      autoTable(doc, {
+        startY: currentY,
+        head: [["Category", "Amount", "% of Total Expense"]],
+        body: catBody,
+        theme: "striped",
+        headStyles: { fillColor: [22, 101, 52] },
+        styles: { fontSize: 9 }
+      });
+
+      currentY = doc.lastAutoTable.finalY + 8;
+    }
+
+    // 6. Budgets in Report
+    if (monthBudgets.length > 0) {
+      if (currentY > 230) {
+        doc.addPage();
+        currentY = 20;
+      }
+      doc.setFontSize(11);
+      doc.setFont("helvetica", "bold");
+      doc.text("Monthly Budget Status", 14, currentY);
+      currentY += 4;
+
+      const budgetBody = monthBudgets.map(b => {
+        const spent = monthTransactions
+          .filter(x => x.type === "expense" && x.category === b.category)
+          .reduce((s, x) => s + Number(x.amount), 0);
+        const rem = b.amount - spent;
+        return [
+          b.category,
+          `${curSymbol} ${b.amount.toLocaleString()}`,
+          `${curSymbol} ${spent.toLocaleString()}`,
+          rem >= 0 ? `${curSymbol} ${rem.toLocaleString()}` : `⚠️ -${curSymbol} ${Math.abs(rem).toLocaleString()} (Exceeded)`
+        ];
+      });
+
+      autoTable(doc, {
+        startY: currentY,
+        head: [["Category", "Budget Limit", "Spent", "Remaining"]],
+        body: budgetBody,
+        theme: "grid",
+        headStyles: { fillColor: [55, 65, 81] },
+        styles: { fontSize: 9 }
+      });
+
+      currentY = doc.lastAutoTable.finalY + 8;
+    }
+
+    // 7. Itemized Transactions Table
+    if (currentY > 220) {
+      doc.addPage();
+      currentY = 20;
+    }
+
+    doc.setFontSize(11);
+    doc.setFont("helvetica", "bold");
+    doc.text("Itemized Transactions Ledger", 14, currentY);
+    currentY += 4;
+
+    const txBody = monthTransactions.map(t => [
+      t.date,
+      t.description || t.notes || "-",
+      t.category,
+      t.method,
+      t.type.toUpperCase(),
+      `${t.type === "expense" ? "-" : "+"} ${curSymbol} ${Number(t.amount).toLocaleString()}`
+    ]);
+
+    autoTable(doc, {
+      startY: currentY,
+      head: [["Date", "Description", "Category", "Payment Method", "Type", "Amount"]],
+      body: txBody,
+      theme: "striped",
+      headStyles: { fillColor: [15, 159, 110] },
+      styles: { fontSize: 8.5, cellPadding: 3 },
+      columnStyles: {
+        5: { halign: "right", fontStyle: "bold" }
+      }
+    });
+
+    // Footer
+    const pageCount = doc.internal.getNumberOfPages();
+    for (let i = 1; i <= pageCount; i++) {
+      doc.setPage(i);
+      doc.setFontSize(8);
+      doc.setTextColor(150, 150, 150);
+      doc.text(
+        `Expence Manager • 100% Offline & Private • Page ${i} of ${pageCount}`,
+        105,
+        290,
+        { align: "center" }
+      );
+    }
+
+    return doc;
+  };
+
+  // Download PDF
+  const handleDownloadPDF = () => {
+    try {
+      const doc = generatePDFDoc();
+      doc.save(`Expence-Report-${selectedMonth}.pdf`);
+      notify("PDF Report downloaded!");
+    } catch (err) {
+      console.error(err);
+      alert("Error generating PDF. Please try again.");
+    }
+  };
+
+  // Share PDF
+  const handleSharePDF = async () => {
+    try {
+      const summaryText = `📊 Expence Manager Report (${formattedMonthName}) for ${userName}\n• Income: ${money(monthIncome)}\n• Expenses: ${money(monthExpense)}\n• Net Savings: ${money(monthSavings)} (${savingsRate}%)\n\nGenerated with Expence Manager Offline App.`;
+      
+      if (Capacitor.isNativePlatform()) {
+        await Share.share({
+          title: `Financial Report - ${formattedMonthName}`,
+          text: summaryText,
+          dialogTitle: "Share Monthly Financial Report"
+        });
+      } else if (navigator.share) {
+        await navigator.share({
+          title: `Financial Report - ${formattedMonthName}`,
+          text: summaryText
+        });
+      } else {
+        handleDownloadPDF();
+      }
+    } catch {
+      handleDownloadPDF();
+    }
+  };
+
+  return (
+    <>
+      <Card className="print-hide">
+        <div className="cardhead">
+          <div>
+            <h3>Monthly Financial Reports</h3>
+            <small>Generate, preview, print and share offline PDF financial statements.</small>
+          </div>
+          {monthTransactions.length > 0 && (
+            <div className="pdf-btn-group">
+              <button className="primary" onClick={handleDownloadPDF} style={{ display: "inline-flex", gap: "6px" }}>
+                <Icons.Download size={16} /> Save PDF
+              </button>
+              <button className="secondary" onClick={handleSharePDF} style={{ display: "inline-flex", gap: "6px" }}>
+                <Icons.Share2 size={16} /> Share
+              </button>
+              <button className="secondary" onClick={() => window.print()} style={{ display: "inline-flex", gap: "6px" }}>
+                <Icons.Printer size={16} /> Print
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="monthpick" style={{ marginTop: "16px" }}>
+          <label style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+            <span>Select Report Month:</span>
+            <input
+              type="month"
+              value={selectedMonth}
+              onChange={e => setSelectedMonth(e.target.value)}
+            />
+          </label>
+        </div>
+      </Card>
+
+      {/* If No Data for Selected Month, show clear message without fake data */}
+      {monthTransactions.length === 0 ? (
+        <Card style={{ padding: "40px 20px", textAlign: "center", marginTop: "18px" }}>
+          <div className="empty">
+            <Icons.FileX size={44} />
+            <b>No financial data available for this month.</b>
+            <small>
+              Add transactions first to generate a professional monthly report.
+            </small>
+          </div>
+        </Card>
+      ) : (
+        /* Professional On-Screen Financial Statement */
+        <div className="statement-doc">
+          <div className="statement-header">
+            <div>
+              <h2 style={{ color: "#0f9f6e" }}>EXPENCE MANAGER</h2>
+              <p style={{ margin: "2px 0 0", color: "#4b554b", fontSize: "13px" }}>
+                Personal Finance Report • <b>{formattedMonthName}</b>
+              </p>
+              <small style={{ color: "#7b857b" }}>
+                Prepared for: <b>{userName}</b> (Administrator) • Generated on {today()}
+              </small>
+            </div>
+            <div style={{ textAlign: "right" }}>
+              <span className="brand-badge" style={{ fontSize: "11px", padding: "4px 8px" }}>
+                OFFLINE CERTIFIED
+              </span>
+              <div style={{ fontSize: "11px", color: "#7b857b", marginTop: "4px" }}>
+                Currency: {currencyCode}
+              </div>
+            </div>
+          </div>
+
+          {/* Monthly KPI Summary */}
+          <div className="statement-summary-pills">
+            <div className="statement-pill">
+              <span>TOTAL INCOME</span>
+              <b style={{ color: "#0f9f6e" }}>{money(monthIncome)}</b>
+            </div>
+            <div className="statement-pill">
+              <span>TOTAL EXPENSE</span>
+              <b style={{ color: "#ef4444" }}>{money(monthExpense)}</b>
+            </div>
+            <div className="statement-pill">
+              <span>SAVINGS</span>
+              <b style={{ color: monthSavings >= 0 ? "#0f9f6e" : "#ef4444" }}>{money(monthSavings)}</b>
+            </div>
+            <div className="statement-pill">
+              <span>SAVINGS RATE</span>
+              <b style={{ color: "#6366f1" }}>{savingsRate}%</b>
+            </div>
+          </div>
+
+          {/* Monthly Insights */}
+          <h4 style={{ margin: "18px 0 8px", fontSize: "14px" }}>Monthly Insights</h4>
+          <div className="insight-boxes-grid">
+            <div className="insight-box">
+              <span>Highest Spending Category</span>
+              <b>{highestSpendingCat ? highestSpendingCat[0] : "N/A"}</b>
+            </div>
+            <div className="insight-box">
+              <span>Highest Single Expense</span>
+              <b>{highestSingleExpense > 0 ? money(highestSingleExpense) : "N/A"}</b>
+            </div>
+            <div className="insight-box">
+              <span>Average Daily Expense</span>
+              <b>{money(avgDailyExpense)}</b>
+            </div>
+            <div className="insight-box">
+              <span>Total Transactions</span>
+              <b>{monthTransactions.length}</b>
+            </div>
+          </div>
+
+          {/* Category Breakdown */}
+          {categoryBreakdown.length > 0 && (
+            <div style={{ margin: "20px 0" }}>
+              <h4 style={{ margin: "0 0 10px", fontSize: "14px" }}>Expense by Category</h4>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))", gap: "10px" }}>
+                {categoryBreakdown.map(([name, val]) => (
+                  <div
+                    key={name}
+                    style={{
+                      padding: "10px 14px",
+                      background: "#f9fbf9",
+                      borderRadius: "10px",
+                      border: "1px solid #edf0ed",
+                      fontSize: "12.5px"
+                    }}
+                  >
+                    <div style={{ color: "#667066" }}>{name}</div>
+                    <b>
+                      {money(val)} ({Math.round((val / (monthExpense || 1)) * 100)}%)
+                    </b>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Budgets Section in Report */}
+          {monthBudgets.length > 0 && (
+            <div style={{ margin: "20px 0" }}>
+              <h4 style={{ margin: "0 0 10px", fontSize: "14px" }}>Monthly Budgets</h4>
+              <table className="statement-table">
+                <thead>
+                  <tr>
+                    <th>Category</th>
+                    <th>Budget Limit</th>
+                    <th>Spent</th>
+                    <th>Remaining</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {monthBudgets.map(b => {
+                    const spent = monthTransactions
+                      .filter(x => x.type === "expense" && x.category === b.category)
+                      .reduce((s, x) => s + Number(x.amount), 0);
+                    const rem = b.amount - spent;
+                    return (
+                      <tr key={b.id}>
+                        <td><b>{b.category}</b></td>
+                        <td>{money(b.amount)}</td>
+                        <td>{money(spent)}</td>
+                        <td style={{ color: rem < 0 ? "#ef4444" : "#0f9f6e", fontWeight: 700 }}>
+                          {rem < 0 ? `⚠️ -${money(Math.abs(rem))} (Exceeded)` : money(rem)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Itemized Transactions Table */}
+          <h4 style={{ margin: "20px 0 8px", fontSize: "14px" }}>Itemized Transactions Ledger</h4>
+          <table className="statement-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Description</th>
+                <th>Category</th>
+                <th>Payment Method</th>
+                <th>Type</th>
+                <th style={{ textAlign: "right" }}>Amount</th>
+              </tr>
+            </thead>
+            <tbody>
+              {monthTransactions.map(t => (
+                <tr key={t.id}>
+                  <td>{t.date}</td>
+                  <td>{t.description || t.notes || "-"}</td>
+                  <td><b>{t.category}</b></td>
+                  <td>{t.method}</td>
+                  <td style={{ color: t.type === "expense" ? "#ef4444" : "#0f9f6e", fontWeight: 700 }}>
+                    {t.type.toUpperCase()}
+                  </td>
+                  <td
+                    style={{
+                      textAlign: "right",
+                      fontWeight: 800,
+                      color: t.type === "expense" ? "#ef4444" : "#0f9f6e"
+                    }}
+                  >
+                    {t.type === "expense" ? "-" : "+"}
+                    {money(t.amount)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </>
+  );
+}
+
+// ----------------------------------------------------
+// FINANCIAL ANALYTICS
+// ----------------------------------------------------
+function Analytics({ tx, month, setMonth, money }) {
+  const mt = tx.filter(x => x.date && x.date.startsWith(month));
+  const by = Object.entries(
+    mt
+      .filter(x => x.type === "expense")
+      .reduce((a, x) => ((a[x.category] = (a[x.category] || 0) + Number(x.amount)), a), {})
+  ).map(([name, value]) => ({ name, value }));
+
+  const months = [...Array(6)].map((_, i) => {
+    const d = new Date();
+    d.setMonth(d.getMonth() - 5 + i);
+    const k = d.toISOString().slice(0, 7);
+    return {
+      name: k.slice(5) + "/" + k.slice(2, 4),
+      income: tx.filter(x => x.date && x.date.startsWith(k) && x.type === "income").reduce((s, x) => s + Number(x.amount), 0),
+      expense: tx.filter(x => x.date && x.date.startsWith(k) && x.type === "expense").reduce((s, x) => s + Number(x.amount), 0)
+    };
+  });
+
+  const colors = ["#16a34a", "#f97316", "#ef4444", "#3b82f6", "#8b5cf6", "#eab308", "#06b6d4", "#ec4899"];
+
+  return (
+    <>
+      <div className="monthpick">
+        <label>
+          Select Analytics Month:
+          <input type="month" value={month} onChange={e => setMonth(e.target.value)} />
+        </label>
+      </div>
+
+      <div className="grid2">
+        <Card>
+          <h3>Expense by category ({month})</h3>
+          <div className="chart">
+            <ResponsiveContainer>
+              <PieChart>
+                <Pie data={by} dataKey="value" nameKey="name" outerRadius={100} label>
+                  {by.map((_, i) => (
+                    <Cell key={i} fill={colors[i % colors.length]} />
+                  ))}
+                </Pie>
+                <Tooltip formatter={v => money(v)} />
+              </PieChart>
+            </ResponsiveContainer>
+          </div>
+          {by.map((x, i) => (
+            <div className="legendrow" key={x.name}>
+              <i style={{ background: colors[i % colors.length] }} />
+              <span>{x.name}</span>
+              <b>{money(x.value)}</b>
+            </div>
+          ))}
+          {!by.length && <Empty text="No expenses recorded for this month." />}
+        </Card>
+
+        <Card>
+          <h3>Income vs Expense (6 Months)</h3>
+          <div className="chart">
+            <ResponsiveContainer>
+              <BarChart data={months}>
+                <CartesianGrid strokeDasharray="3 3" />
+                <XAxis dataKey="name" />
+                <YAxis />
+                <Tooltip formatter={v => money(v)} />
+                <Legend />
+                <Bar dataKey="income" fill="#16a34a" name="Income" />
+                <Bar dataKey="expense" fill="#ef4444" name="Expense" />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </Card>
+      </div>
+    </>
+  );
+}
+
+// ----------------------------------------------------
+// MONTHLY BUDGETS
+// ----------------------------------------------------
+function Budgets({ data, setData, notify, money, month, setMonth }) {
+  const [name, setName] = useState("Food");
+  const [amount, setAmount] = useState("");
+
+  const spent = c =>
+    (data.transactions || [])
+      .filter(x => x.type === "expense" && x.category === c && x.date && x.date.startsWith(month))
+      .reduce((s, x) => s + Number(x.amount), 0);
+
+  const add = e => {
+    e.preventDefault();
+    if (Number(amount) > 0) {
+      setData(d => ({
+        ...d,
+        budgets: [...d.budgets, { id: uid(), category: name, amount: Number(amount), month }]
+      }));
+      setAmount("");
+      notify("Budget added");
+    }
+  };
+
+  const catList = [
+    ...new Set(data.categories.map(c => (typeof c === "string" ? c : c.name)))
+  ];
+
+  return (
+    <>
+      <div className="monthpick" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <label>
+          <span>Budget Month:</span>
+          <input type="month" value={month} onChange={e => setMonth(e.target.value)} />
+        </label>
+      </div>
+
+      <Card>
+        <form className="inlineform" onSubmit={add}>
+          <select value={name} onChange={e => setName(e.target.value)}>
+            {catList.map(c => (
+              <option key={c}>{c}</option>
+            ))}
+          </select>
+          <input
+            type="number"
+            min="1"
+            placeholder="Budget amount"
+            value={amount}
+            onChange={e => setAmount(e.target.value)}
+            required
+          />
+          <button className="primary" type="submit">
+            Add Budget
+          </button>
+        </form>
+      </Card>
+
+      <div className="cardsgrid">
+        {data.budgets.map(b => {
+          const s = spent(b.category);
+          const p = Math.round((s / (b.amount || 1)) * 100);
+          return (
+            <Card key={b.id}>
+              <div className="cardhead">
+                <h3>{b.category}</h3>
+                <button
+                  title="Delete Budget"
+                  onClick={() => setData(d => ({ ...d, budgets: d.budgets.filter(x => x.id !== b.id) }))}
+                >
+                  <Icons.Trash2 size={16} />
+                </button>
+              </div>
+              <b>
+                {money(s)} / {money(b.amount)}
+              </b>
+              <div className="bar">
+                <i
+                  className={p >= 100 ? "danger" : p >= 80 ? "warning" : ""}
+                  style={{ width: Math.min(100, p) + "%" }}
+                />
+              </div>
+              <small style={{ display: "block", marginTop: "6px", fontWeight: 600, color: p >= 100 ? "#ef4444" : p >= 80 ? "#f59e0b" : "#0f9f6e" }}>
+                {p >= 100 ? "⚠️ Budget exceeded" : `${p}% used`}
+              </small>
+            </Card>
+          );
+        })}
+      </div>
+      {!data.budgets.length && <Empty text="No budgets yet. Create your first monthly budget." />}
+    </>
+  );
+}
+
+// ----------------------------------------------------
+// SAVINGS GOALS
+// ----------------------------------------------------
+function Goals({ data, setData, notify, money }) {
+  const [name, setName] = useState("New Laptop");
+  const [target, setTarget] = useState("");
+
+  const add = e => {
+    e.preventDefault();
+    if (Number(target) > 0) {
+      setData(d => ({
+        ...d,
+        goals: [...d.goals, { id: uid(), name, target: Number(target), saved: 0 }]
+      }));
+      setTarget("");
+      notify("Savings goal created");
+    }
+  };
+
+  return (
+    <>
+      <Card>
+        <form className="inlineform" onSubmit={add}>
+          <input value={name} onChange={e => setName(e.target.value)} placeholder="Goal name" required />
+          <input type="number" min="1" value={target} onChange={e => setTarget(e.target.value)} placeholder="Target amount" required />
+          <button className="primary" type="submit">
+            Create Goal
+          </button>
+        </form>
+      </Card>
+
+      <div className="cardsgrid">
+        {data.goals.map(g => {
+          const p = Math.min(100, Math.round((g.saved / (g.target || 1)) * 100));
+          return (
+            <Card key={g.id}>
+              <div className="cardhead">
+                <h3>🏆 {g.name}</h3>
+                <button
+                  title="Delete Goal"
+                  onClick={() => setData(d => ({ ...d, goals: d.goals.filter(x => x.id !== g.id) }))}
+                >
+                  <Icons.Trash2 size={16} />
+                </button>
+              </div>
+              <h2>
+                {money(g.saved)} <small style={{ color: "#7b857b", fontSize: "14px" }}>/ {money(g.target)}</small>
+              </h2>
+              <div className="bar">
+                <i style={{ width: p + "%" }} />
+              </div>
+              <div className="goalactions">
+                <button
+                  onClick={() => {
+                    const v = Number(prompt("Amount to add:"));
+                    if (v > 0) {
+                      setData(d => ({
+                        ...d,
+                        goals: d.goals.map(x => (x.id === g.id ? { ...x, saved: x.saved + v } : x))
+                      }));
+                      notify("Savings updated");
+                    }
+                  }}
+                >
+                  + Add money
+                </button>
+                <span style={{ fontWeight: 800 }}>{p}%</span>
+              </div>
+            </Card>
+          );
+        })}
+      </div>
+      {!data.goals.length && <Empty text="No savings goals yet. Create a target to track progress." />}
+    </>
+  );
+}
+
+// ----------------------------------------------------
+// DEBTS & KHATA
 // ----------------------------------------------------
 function DebtsView({ debts, setData, money, notify }) {
   const [person, setPerson] = useState("");
@@ -1207,11 +2136,11 @@ function DebtsView({ debts, setData, money, notify }) {
       ...d,
       debts: d.debts.map(x => (x.id === id ? { ...x, settled: !x.settled } : x))
     }));
-    notify("Debt status updated");
+    notify("Status updated");
   };
 
   const deleteDebt = id => {
-    if (confirm("Delete this debt entry?")) {
+    if (confirm("Delete this record?")) {
       setData(d => ({ ...d, debts: d.debts.filter(x => x.id !== id) }));
       notify("Record deleted");
     }
@@ -1232,8 +2161,8 @@ function DebtsView({ debts, setData, money, notify }) {
   return (
     <>
       <div className="stats">
-        <Stat title="Total You Lent (To Receive)" value={money(totalLent)} icon={Icons.ArrowDownLeft} kind="income" />
-        <Stat title="Total You Borrowed (To Pay)" value={money(totalBorrowed)} icon={Icons.ArrowUpRight} kind="expense" />
+        <Stat title="Total Lent (To Receive)" value={money(totalLent)} icon={Icons.ArrowDownLeft} kind="income" />
+        <Stat title="Total Borrowed (To Pay)" value={money(totalBorrowed)} icon={Icons.ArrowUpRight} kind="expense" />
         <Stat
           title="Net Position"
           value={(netDebt >= 0 ? "+" : "") + money(netDebt)}
@@ -1245,11 +2174,11 @@ function DebtsView({ debts, setData, money, notify }) {
       <Card>
         <h3>Add Lent / Borrowed Record (Khata)</h3>
         <form onSubmit={addDebt} className="formgrid" style={{ marginTop: "12px" }}>
-          <Field label="Person / Contact Name">
-            <input placeholder="e.g. Rahul, Aman, Store" value={person} onChange={e => setPerson(e.target.value)} required />
+          <Field label="Person / Contact">
+            <input placeholder="Name (e.g. Rahul, Store)" value={person} onChange={e => setPerson(e.target.value)} required />
           </Field>
 
-          <Field label="Transaction Type">
+          <Field label="Type">
             <select value={type} onChange={e => setType(e.target.value)}>
               <option value="lent">🟢 I Lent Money (They owe me)</option>
               <option value="borrowed">🔴 I Borrowed Money (I owe them)</option>
@@ -1260,18 +2189,18 @@ function DebtsView({ debts, setData, money, notify }) {
             <input type="number" min="1" placeholder="0" value={amount} onChange={e => setAmount(e.target.value)} required />
           </Field>
 
-          <Field label="Due / Promise Date">
+          <Field label="Due Date">
             <input type="date" value={dueDate} onChange={e => setDueDate(e.target.value)} />
           </Field>
 
           <div style={{ gridColumn: "1 / -1" }}>
             <Field label="Purpose / Note">
-              <input placeholder="e.g. Dinner bill, Trip share, Urgent loan" value={notes} onChange={e => setNotes(e.target.value)} />
+              <input placeholder="e.g. Dinner bill, Trip share" value={notes} onChange={e => setNotes(e.target.value)} />
             </Field>
           </div>
 
           <button className="primary" style={{ gridColumn: "1 / -1", padding: "12px" }} type="submit">
-            + Save Khata Entry
+            + Save Record
           </button>
         </form>
       </Card>
@@ -1279,7 +2208,7 @@ function DebtsView({ debts, setData, money, notify }) {
       <div style={{ marginTop: "20px" }}>
         <div className="chips">
           {[
-            ["active", "Pending / Unsettled"],
+            ["active", "Pending"],
             ["all", "All Records"],
             ["lent", "Lent Only"],
             ["borrowed", "Borrowed Only"],
@@ -1299,7 +2228,7 @@ function DebtsView({ debts, setData, money, notify }) {
                   {d.settled ? "✓ Settled" : d.type === "lent" ? "You Lent" : "You Borrowed"}
                 </span>
                 <button title="Delete" onClick={() => deleteDebt(d.id)}>
-                  <Icons.Trash2 size={15} />
+                  <Icons.Trash2 size={16} />
                 </button>
               </div>
               <h2 style={{ margin: "10px 0 4px", fontSize: "20px" }}>{money(d.amount)}</h2>
@@ -1308,7 +2237,7 @@ function DebtsView({ debts, setData, money, notify }) {
                 Due: {d.dueDate} {d.notes ? `• ${d.notes}` : ""}
               </small>
 
-              <div style={{ marginTop: "14px", display: "flex", gap: "8px" }}>
+              <div style={{ marginTop: "14px" }}>
                 <button
                   className={d.settled ? "secondary" : "primary"}
                   style={{ width: "100%", padding: "8px", fontSize: "12px" }}
@@ -1320,7 +2249,7 @@ function DebtsView({ debts, setData, money, notify }) {
             </Card>
           ))}
         </div>
-        {!filteredDebts.length && <Empty text="No debts or lending records in this filter." />}
+        {!filteredDebts.length && <Empty text="No debts or khata records in this filter." />}
       </div>
     </>
   );
@@ -1335,16 +2264,9 @@ function CategoriesManager({ categories, setData, notify, tx }) {
   const [color, setColor] = useState("#0f9f6e");
 
   const colors = [
-    "#0f9f6e",
-    "#06b6d4",
-    "#3b82f6",
-    "#8b5cf6",
-    "#ec4899",
-    "#ef4444",
-    "#f97316",
-    "#f59e0b",
-    "#10b981",
-    "#6b7280"
+    "#0f9f6e", "#06b6d4", "#3b82f6", "#8b5cf6",
+    "#ec4899", "#ef4444", "#f97316", "#f59e0b",
+    "#10b981", "#6b7280"
   ];
 
   const addCategory = e => {
@@ -1360,7 +2282,7 @@ function CategoriesManager({ categories, setData, notify, tx }) {
     const newCat = { name: name.trim(), type, color };
     setData(d => ({ ...d, categories: [...d.categories, newCat] }));
     setName("");
-    notify("Custom category added");
+    notify("Category added");
   };
 
   const deleteCategory = catName => {
@@ -1384,10 +2306,10 @@ function CategoriesManager({ categories, setData, notify, tx }) {
         <h3>Create Custom Category</h3>
         <form onSubmit={addCategory} className="formgrid" style={{ marginTop: "12px" }}>
           <Field label="Category Name">
-            <input placeholder="e.g. Gym, Pet, Crypto, Freelance" value={name} onChange={e => setName(e.target.value)} required />
+            <input placeholder="e.g. Gym, Pet, Crypto" value={name} onChange={e => setName(e.target.value)} required />
           </Field>
 
-          <Field label="Category Type">
+          <Field label="Type">
             <select value={type} onChange={e => setType(e.target.value)}>
               <option value="expense">Expense Category</option>
               <option value="income">Income Category</option>
@@ -1395,7 +2317,7 @@ function CategoriesManager({ categories, setData, notify, tx }) {
           </Field>
 
           <div style={{ gridColumn: "1 / -1" }}>
-            <span style={{ display: "block", fontSize: "12px", fontWeight: 700, marginBottom: "8px", color: "#556055" }}>
+            <span style={{ display: "block", fontSize: "12.5px", fontWeight: 700, marginBottom: "8px", color: "#4b554b" }}>
               Tag Color
             </span>
             <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
@@ -1405,12 +2327,11 @@ function CategoriesManager({ categories, setData, notify, tx }) {
                   key={c}
                   onClick={() => setColor(c)}
                   style={{
-                    width: "28px",
-                    height: "28px",
+                    width: "30px",
+                    height: "30px",
                     borderRadius: "50%",
                     backgroundColor: c,
-                    border: color === c ? "3px solid #111" : "2px solid transparent",
-                    cursor: "pointer"
+                    border: color === c ? "3px solid #111" : "2px solid transparent"
                   }}
                 />
               ))}
@@ -1438,7 +2359,7 @@ function CategoriesManager({ categories, setData, notify, tx }) {
                   <small style={{ color: "#7b857b", fontWeight: 400 }}>({count} tx)</small>
                 </div>
                 <button title="Delete Category" onClick={() => deleteCategory(catName)}>
-                  <Icons.Trash2 size={15} color="#ef4444" />
+                  <Icons.Trash2 size={16} color="#ef4444" />
                 </button>
               </div>
             );
@@ -1459,7 +2380,7 @@ function CategoriesManager({ categories, setData, notify, tx }) {
                   <small style={{ color: "#7b857b", fontWeight: 400 }}>({count} tx)</small>
                 </div>
                 <button title="Delete Category" onClick={() => deleteCategory(catName)}>
-                  <Icons.Trash2 size={15} color="#ef4444" />
+                  <Icons.Trash2 size={16} color="#ef4444" />
                 </button>
               </div>
             );
@@ -1471,432 +2392,12 @@ function CategoriesManager({ categories, setData, notify, tx }) {
 }
 
 // ----------------------------------------------------
-// PRINTABLE PDF STATEMENTS & REPORTS
-// ----------------------------------------------------
-function ReportsView({ tx, money, currencyCode, categories }) {
-  const [period, setPeriod] = useState("month");
-  const [selectedMonth, setSelectedMonth] = useState(today().slice(0, 7));
-  const [from, setFrom] = useState(today().slice(0, 8) + "01");
-  const [to, setTo] = useState(today());
-
-  const filteredTx = useMemo(() => {
-    return tx.filter(x => {
-      if (period === "month") return x.date.startsWith(selectedMonth);
-      if (period === "custom") return (!from || x.date >= from) && (!to || x.date <= to);
-      return true; // all
-    });
-  }, [tx, period, selectedMonth, from, to]);
-
-  const inc = filteredTx.filter(x => x.type === "income").reduce((s, x) => s + Number(x.amount), 0);
-  const exp = filteredTx.filter(x => x.type === "expense").reduce((s, x) => s + Number(x.amount), 0);
-  const sav = inc - exp;
-
-  const catBreakdown = useMemo(() => {
-    const map = {};
-    filteredTx
-      .filter(x => x.type === "expense")
-      .forEach(x => {
-        map[x.category] = (map[x.category] || 0) + Number(x.amount);
-      });
-    return Object.entries(map).sort((a, b) => b[1] - a[1]);
-  }, [filteredTx]);
-
-  const handlePrint = () => {
-    window.print();
-  };
-
-  return (
-    <>
-      <Card className="print-hide">
-        <div className="cardhead">
-          <div>
-            <h3>Generate Financial Statement</h3>
-            <small>Filter and export a printable PDF audit report for tax or personal records.</small>
-          </div>
-          <button className="primary" onClick={handlePrint} style={{ display: "flex", gap: "6px", alignItems: "center" }}>
-            <Icons.Printer size={16} /> Print / Save PDF
-          </button>
-        </div>
-
-        <div className="toolbar" style={{ marginTop: "14px" }}>
-          <select value={period} onChange={e => setPeriod(e.target.value)}>
-            <option value="month">Specific Month</option>
-            <option value="custom">Custom Date Range</option>
-            <option value="all">All-Time History</option>
-          </select>
-          {period === "month" && (
-            <input type="month" value={selectedMonth} onChange={e => setSelectedMonth(e.target.value)} />
-          )}
-          {period === "custom" && (
-            <>
-              <input type="date" value={from} onChange={e => setFrom(e.target.value)} />
-              <input type="date" value={to} onChange={e => setTo(e.target.value)} />
-            </>
-          )}
-        </div>
-      </Card>
-
-      {/* Printable Statement Document */}
-      <div className="statement-doc">
-        <div className="statement-header">
-          <div>
-            <h2>EXPENSE VAULT FINANCIAL STATEMENT</h2>
-            <p style={{ margin: "2px 0", color: "#667066", fontSize: "12px" }}>
-              Account: <b>Maan Patel</b> (Local Ledger) • Generated on {today()}
-            </p>
-            <small style={{ color: "#7b857b" }}>
-              Period: {period === "month" ? selectedMonth : period === "custom" ? `${from} to ${to}` : "All Records"} •
-              Currency: {currencyCode}
-            </small>
-          </div>
-          <div style={{ textAlign: "right" }}>
-            <span style={{ fontSize: "18px", fontWeight: 800, color: "#0f9f6e" }}>VAULT EXPENSE</span>
-            <div style={{ fontSize: "11px", color: "#7b857b" }}>Verified Local Export</div>
-          </div>
-        </div>
-
-        <div className="statement-summary-pills">
-          <div className="statement-pill">
-            <span>TOTAL INCOME</span>
-            <b style={{ color: "#0f9f6e" }}>{money(inc)}</b>
-          </div>
-          <div className="statement-pill">
-            <span>TOTAL EXPENSES</span>
-            <b style={{ color: "#ef4444" }}>{money(exp)}</b>
-          </div>
-          <div className="statement-pill">
-            <span>NET SAVINGS</span>
-            <b style={{ color: sav >= 0 ? "#0f9f6e" : "#ef4444" }}>{money(sav)}</b>
-          </div>
-          <div className="statement-pill">
-            <span>TRANSACTIONS</span>
-            <b>{filteredTx.length}</b>
-          </div>
-        </div>
-
-        {catBreakdown.length > 0 && (
-          <div style={{ margin: "20px 0" }}>
-            <h4 style={{ margin: "0 0 8px", fontSize: "13px" }}>Expense Category Breakdown</h4>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))", gap: "8px" }}>
-              {catBreakdown.map(([name, val]) => (
-                <div
-                  key={name}
-                  style={{
-                    padding: "8px 12px",
-                    background: "#f9fbf9",
-                    borderRadius: "8px",
-                    border: "1px solid #edf0ed",
-                    fontSize: "12px"
-                  }}
-                >
-                  <div style={{ color: "#667066" }}>{name}</div>
-                  <b>
-                    {money(val)} ({Math.round((val / (exp || 1)) * 100)}%)
-                  </b>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <h4 style={{ margin: "16px 0 6px", fontSize: "14px" }}>Itemized Transactions Ledger</h4>
-        <table className="statement-table">
-          <thead>
-            <tr>
-              <th>Date</th>
-              <th>Category</th>
-              <th>Method</th>
-              <th>Description / Notes</th>
-              <th>Type</th>
-              <th style={{ textAlign: "right" }}>Amount</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filteredTx.map(t => (
-              <tr key={t.id}>
-                <td>{t.date}</td>
-                <td>
-                  <b>{t.category}</b>
-                </td>
-                <td>{t.method}</td>
-                <td>{t.description || t.notes || "-"}</td>
-                <td style={{ color: t.type === "expense" ? "#ef4444" : "#0f9f6e", fontWeight: 700 }}>
-                  {t.type.toUpperCase()}
-                </td>
-                <td
-                  style={{
-                    textAlign: "right",
-                    fontWeight: 800,
-                    color: t.type === "expense" ? "#ef4444" : "#0f9f6e"
-                  }}
-                >
-                  {t.type === "expense" ? "-" : "+"}
-                  {money(t.amount)}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-
-        {!filteredTx.length && <Empty text="No transaction records found in this period." />}
-      </div>
-    </>
-  );
-}
-
-// ----------------------------------------------------
-// ANALYTICS VIEW
-// ----------------------------------------------------
-function Analytics({ tx, month, setMonth, money }) {
-  const mt = tx.filter(x => x.date.startsWith(month));
-  const by = Object.entries(
-    mt
-      .filter(x => x.type === "expense")
-      .reduce((a, x) => ((a[x.category] = (a[x.category] || 0) + Number(x.amount)), a), {})
-  ).map(([name, value]) => ({ name, value }));
-
-  const months = [...Array(6)].map((_, i) => {
-    const d = new Date();
-    d.setMonth(d.getMonth() - 5 + i);
-    const k = d.toISOString().slice(0, 7);
-    return {
-      name: k.slice(5) + "/" + k.slice(2, 4),
-      income: tx.filter(x => x.date.startsWith(k) && x.type === "income").reduce((s, x) => s + Number(x.amount), 0),
-      expense: tx.filter(x => x.date.startsWith(k) && x.type === "expense").reduce((s, x) => s + Number(x.amount), 0)
-    };
-  });
-
-  const colors = ["#16a34a", "#f97316", "#ef4444", "#3b82f6", "#8b5cf6", "#eab308", "#06b6d4", "#ec4899"];
-
-  return (
-    <>
-      <div className="monthpick">
-        <label>
-          Select Analytics Month:
-          <input type="month" value={month} onChange={e => setMonth(e.target.value)} />
-        </label>
-      </div>
-
-      <div className="grid2">
-        <Card>
-          <h3>Expenses by Category ({month})</h3>
-          <div className="chart">
-            <ResponsiveContainer>
-              <PieChart>
-                <Pie data={by} dataKey="value" nameKey="name" outerRadius={100} label>
-                  {by.map((_, i) => (
-                    <Cell key={i} fill={colors[i % colors.length]} />
-                  ))}
-                </Pie>
-                <Tooltip formatter={v => money(v)} />
-              </PieChart>
-            </ResponsiveContainer>
-          </div>
-          {by.map((x, i) => (
-            <div className="legendrow" key={x.name}>
-              <i style={{ background: colors[i % colors.length] }} />
-              <span>{x.name}</span>
-              <b>{money(x.value)}</b>
-            </div>
-          ))}
-          {!by.length && <Empty text="No expenses recorded for this month." />}
-        </Card>
-
-        <Card>
-          <h3>Income vs Expense (Last 6 Months)</h3>
-          <div className="chart">
-            <ResponsiveContainer>
-              <BarChart data={months}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="name" />
-                <YAxis />
-                <Tooltip formatter={v => money(v)} />
-                <Legend />
-                <Bar dataKey="income" fill="#16a34a" name="Income" />
-                <Bar dataKey="expense" fill="#ef4444" name="Expense" />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </Card>
-      </div>
-    </>
-  );
-}
-
-// ----------------------------------------------------
-// BUDGETS & LIMITS
-// ----------------------------------------------------
-function Budgets({ data, setData, notify, money, month }) {
-  const [name, setName] = useState("Food");
-  const [amount, setAmount] = useState("");
-
-  const spent = c =>
-    data.transactions
-      .filter(x => x.type === "expense" && x.category === c && x.date.startsWith(month))
-      .reduce((s, x) => s + Number(x.amount), 0);
-
-  const add = e => {
-    e.preventDefault();
-    if (Number(amount) > 0) {
-      setData(d => ({
-        ...d,
-        budgets: [...d.budgets, { id: uid(), category: name, amount: Number(amount), month }]
-      }));
-      setAmount("");
-      notify("Monthly budget limit set");
-    }
-  };
-
-  const catList = [
-    ...new Set(data.categories.map(c => (typeof c === "string" ? c : c.name)))
-  ];
-
-  return (
-    <>
-      <Card>
-        <h3>Set Monthly Category Budget</h3>
-        <form className="inlineform" onSubmit={add} style={{ marginTop: "12px" }}>
-          <select value={name} onChange={e => setName(e.target.value)}>
-            {catList.map(c => (
-              <option key={c}>{c}</option>
-            ))}
-          </select>
-          <input
-            type="number"
-            min="1"
-            placeholder="Monthly Budget Limit"
-            value={amount}
-            onChange={e => setAmount(e.target.value)}
-            required
-          />
-          <button className="primary" type="submit">
-            Set Budget
-          </button>
-        </form>
-      </Card>
-
-      <div className="cardsgrid">
-        {data.budgets.map(b => {
-          const s = spent(b.category);
-          const p = Math.round((s / (b.amount || 1)) * 100);
-          return (
-            <Card key={b.id}>
-              <div className="cardhead">
-                <h3>{b.category}</h3>
-                <button
-                  title="Delete Budget"
-                  onClick={() => setData(d => ({ ...d, budgets: d.budgets.filter(x => x.id !== b.id) }))}
-                >
-                  <Icons.Trash2 size={15} />
-                </button>
-              </div>
-              <b style={{ fontSize: "16px" }}>
-                {money(s)} / <span style={{ color: "#7b857b" }}>{money(b.amount)}</span>
-              </b>
-              <div className="bar">
-                <i
-                  className={p >= 100 ? "danger" : p >= 80 ? "warning" : ""}
-                  style={{ width: Math.min(100, p) + "%" }}
-                />
-              </div>
-              <small style={{ display: "block", marginTop: "6px", fontWeight: 600, color: p >= 100 ? "#ef4444" : p >= 80 ? "#f59e0b" : "#0f9f6e" }}>
-                {p >= 100 ? "⚠️ Budget Exceeded!" : p >= 80 ? `⚠️ High Usage (${p}%)` : `${p}% used • On Track`}
-              </small>
-            </Card>
-          );
-        })}
-      </div>
-      {!data.budgets.length && <Empty text="No budgets set yet. Create your first category limit above." />}
-    </>
-  );
-}
-
-// ----------------------------------------------------
-// SAVINGS GOALS
-// ----------------------------------------------------
-function Goals({ data, setData, notify, money }) {
-  const [name, setName] = useState("Emergency Fund");
-  const [target, setTarget] = useState("");
-
-  const add = e => {
-    e.preventDefault();
-    if (Number(target) > 0) {
-      setData(d => ({
-        ...d,
-        goals: [...d.goals, { id: uid(), name, target: Number(target), saved: 0 }]
-      }));
-      setTarget("");
-      notify("Savings goal created");
-    }
-  };
-
-  return (
-    <>
-      <Card>
-        <h3>Create New Savings Goal</h3>
-        <form className="inlineform" onSubmit={add} style={{ marginTop: "12px" }}>
-          <input value={name} onChange={e => setName(e.target.value)} placeholder="Goal Name (e.g. New Laptop, Vacation)" required />
-          <input type="number" min="1" value={target} onChange={e => setTarget(e.target.value)} placeholder="Target Amount" required />
-          <button className="primary" type="submit">
-            Create Goal
-          </button>
-        </form>
-      </Card>
-
-      <div className="cardsgrid">
-        {data.goals.map(g => {
-          const percent = Math.min(100, Math.round((g.saved / (g.target || 1)) * 100));
-          return (
-            <Card key={g.id}>
-              <div className="cardhead">
-                <h3>🏆 {g.name}</h3>
-                <button
-                  title="Delete Goal"
-                  onClick={() => setData(d => ({ ...d, goals: d.goals.filter(x => x.id !== g.id) }))}
-                >
-                  <Icons.Trash2 size={15} />
-                </button>
-              </div>
-              <h2>
-                {money(g.saved)} <small style={{ color: "#7b857b", fontSize: "14px" }}>/ {money(g.target)}</small>
-              </h2>
-              <div className="bar">
-                <i style={{ width: percent + "%" }} />
-              </div>
-              <div className="goalactions">
-                <button
-                  onClick={() => {
-                    const v = Number(prompt("Amount to add towards this goal:"));
-                    if (v > 0) {
-                      setData(d => ({
-                        ...d,
-                        goals: d.goals.map(x => (x.id === g.id ? { ...x, saved: x.saved + v } : x))
-                      }));
-                      notify("Goal savings updated!");
-                    }
-                  }}
-                >
-                  + Add Money
-                </button>
-                <span style={{ fontWeight: 800, fontSize: "13px" }}>{percent}%</span>
-              </div>
-            </Card>
-          );
-        })}
-      </div>
-      {!data.goals.length && <Empty text="No savings goals yet. Create a target to stay motivated!" />}
-    </>
-  );
-}
-
-// ----------------------------------------------------
-// SUBSCRIPTIONS & RECURRING BILLS
+// SUBSCRIPTIONS & RECURRING
 // ----------------------------------------------------
 function Recurring({ data, setData, notify, money, onLogPayment }) {
-  const [name, setName] = useState("Netflix");
+  const [name, setName] = useState("Monthly Rent");
   const [amount, setAmount] = useState("");
   const [frequency, setFrequency] = useState("Monthly");
-  const [category, setCategory] = useState("Entertainment");
 
   const add = e => {
     e.preventDefault();
@@ -1905,54 +2406,19 @@ function Recurring({ data, setData, notify, money, onLogPayment }) {
         ...d,
         recurring: [
           ...d.recurring,
-          { id: uid(), name, amount: Number(amount), frequency, category, startDate: today() }
+          { id: uid(), name, amount: Number(amount), frequency, startDate: today() }
         ]
       }));
       setAmount("");
-      notify("Subscription reminder added");
+      notify("Recurring transaction added");
     }
   };
 
-  const logQuickPayment = r => {
-    onLogPayment({
-      amount: r.amount,
-      category: r.category || "Bills",
-      date: today(),
-      time: new Date().toTimeString().slice(0, 5),
-      method: "UPI",
-      description: `${r.name} (${r.frequency})`,
-      notes: "Recurring bill logged"
-    });
-  };
-
-  const monthlyRunRate = (data.recurring || []).reduce((s, r) => {
-    if (r.frequency === "Daily") return s + Number(r.amount) * 30;
-    if (r.frequency === "Weekly") return s + Number(r.amount) * 4;
-    if (r.frequency === "Yearly") return s + Number(r.amount) / 12;
-    return s + Number(r.amount);
-  }, 0);
-
   return (
     <>
-      <div className="stats">
-        <Stat
-          title="Active Subscriptions"
-          value={String(data.recurring.length)}
-          icon={Icons.RefreshCw}
-          kind="save"
-        />
-        <Stat
-          title="Est. Monthly Subscriptions"
-          value={money(monthlyRunRate)}
-          icon={Icons.CreditCard}
-          kind="expense"
-        />
-      </div>
-
       <Card>
-        <h3>Add Recurring Subscription / Bill</h3>
-        <form className="inlineform" onSubmit={add} style={{ marginTop: "12px" }}>
-          <input value={name} onChange={e => setName(e.target.value)} placeholder="Service (e.g. Spotify, Rent, Gym)" required />
+        <form className="inlineform" onSubmit={add}>
+          <input value={name} onChange={e => setName(e.target.value)} placeholder="Name" required />
           <input type="number" min="1" value={amount} onChange={e => setAmount(e.target.value)} placeholder="Amount" required />
           <select value={frequency} onChange={e => setFrequency(e.target.value)}>
             <option>Daily</option>
@@ -1961,38 +2427,46 @@ function Recurring({ data, setData, notify, money, onLogPayment }) {
             <option>Yearly</option>
           </select>
           <button className="primary" type="submit">
-            + Add Reminder
+            Add
           </button>
         </form>
       </Card>
 
-      <div style={{ marginTop: "18px" }}>
+      <div style={{ marginTop: "16px" }}>
         {data.recurring.map(r => (
           <Card className="listcard" key={r.id}>
             <div>
               <b>{r.name}</b>
-              <small>
-                {r.frequency} • Category: {r.category || "General"}
-              </small>
+              <small>{r.frequency} • {r.startDate}</small>
             </div>
             <strong>{money(r.amount)}</strong>
             <button
               className="primary"
-              style={{ fontSize: "11px", padding: "6px 10px" }}
+              style={{ fontSize: "12px", padding: "6px 12px", minHeight: "36px" }}
               title="Record this payment in transactions today"
-              onClick={() => logQuickPayment(r)}
+              onClick={() => {
+                onLogPayment({
+                  amount: r.amount,
+                  category: "Bills",
+                  date: today(),
+                  time: new Date().toTimeString().slice(0, 5),
+                  method: "UPI",
+                  description: `${r.name} (${r.frequency})`,
+                  notes: "Recurring bill"
+                });
+              }}
             >
-              ✓ Pay / Log
+              ✓ Pay
             </button>
             <button
-              title="Delete Subscription"
+              title="Delete"
               onClick={() => setData(d => ({ ...d, recurring: d.recurring.filter(x => x.id !== r.id) }))}
             >
-              <Icons.Trash2 size={15} />
+              <Icons.Trash2 size={16} />
             </button>
           </Card>
         ))}
-        {!data.recurring.length && <Empty text="No active subscriptions or recurring bills." />}
+        {!data.recurring.length && <Empty text="No recurring transactions yet." />}
       </div>
     </>
   );
@@ -2005,45 +2479,26 @@ function CalendarView({ tx, money, onViewReceipt }) {
   const [date, setDate] = useState(today());
   const list = tx.filter(x => x.date === date);
 
-  const dayInc = list.filter(x => x.type === "income").reduce((s, x) => s + Number(x.amount), 0);
-  const dayExp = list.filter(x => x.type === "expense").reduce((s, x) => s + Number(x.amount), 0);
-
   return (
     <Card>
       <div className="monthpick">
         <label>
-          Select Ledger Date:
-          <input type="date" value={date} onChange={e => setDate(e.target.value)} />
+          Select date <input type="date" value={date} onChange={e => setDate(e.target.value)} />
         </label>
       </div>
-
-      <div style={{ display: "flex", gap: "16px", margin: "14px 0", padding: "12px", background: "#f8faf8", borderRadius: "12px" }}>
-        <div>
-          <small style={{ color: "#7b857b", display: "block" }}>Date Income</small>
-          <b style={{ color: "#0f9f6e" }}>{money(dayInc)}</b>
-        </div>
-        <div>
-          <small style={{ color: "#7b857b", display: "block" }}>Date Expense</small>
-          <b style={{ color: "#ef4444" }}>{money(dayExp)}</b>
-        </div>
-      </div>
-
-      <h3>Transactions on {date}</h3>
+      <h3>{date}</h3>
       {list.map(x => (
         <TxRow x={x} key={x.id} money={money} onViewReceipt={onViewReceipt} />
       ))}
-      {!list.length && <Empty text="No transactions recorded on this date." />}
+      {!list.length && <Empty text="No transactions on this date." />}
     </Card>
   );
 }
 
 // ----------------------------------------------------
-// SETTINGS & APP MANAGEMENT
+// SETTINGS
 // ----------------------------------------------------
-function Settings({ data, setData, exportJSON, exportCSV, reset, notify, onOpenWhatsNew }) {
-  const [updateStatus, setUpdateStatus] = useState("idle"); // 'idle' | 'checking' | 'latest' | 'available' | 'error'
-  const [latestRelease, setLatestRelease] = useState(null);
-
+function Settings({ data, setData, exportJSON, exportCSV, reset, notify, onEditProfile }) {
   const importFile = e => {
     const f = e.target.files?.[0];
     if (!f) return;
@@ -2051,59 +2506,52 @@ function Settings({ data, setData, exportJSON, exportCSV, reset, notify, onOpenW
     r.onload = () => {
       try {
         const x = JSON.parse(r.result);
-        if (!x.transactions || !x.settings) throw Error();
-        setData(x);
-        notify("Backup successfully imported");
+        if (!x.transactions && !x.user) throw Error();
+        setData(d => ({
+          ...d,
+          ...x,
+          user: x.user || d.user,
+          transactions: Array.isArray(x.transactions) ? x.transactions : d.transactions
+        }));
+        notify("Backup imported");
       } catch {
-        notify("Invalid backup JSON file");
+        notify("Invalid backup file");
       }
     };
     r.readAsText(f);
   };
 
-  const checkForUpdates = async () => {
-    setUpdateStatus("checking");
-    try {
-      const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`);
-      if (res.ok) {
-        const json = await res.json();
-        setLatestRelease(json);
-        if (json.tag_name && json.tag_name !== `v${APP_VERSION}`) {
-          setUpdateStatus("available");
-        } else {
-          setUpdateStatus("latest");
-        }
-      } else {
-        // Fallback if no releases tagged yet
-        setUpdateStatus("latest");
-      }
-    } catch {
-      setUpdateStatus("error");
-    }
-  };
+  const userName = data.user?.name || "Maan Patel";
+  const userInitials = getInitials(userName);
+  const lastBackup = data.settings?.lastBackup || "Never";
 
   return (
     <div className="settings">
+      {/* Profile Card */}
       <Card className="admin-profile">
         <div className="profile-head">
-          <div className="avatar large">MP</div>
-          <div>
-            <span className="eyebrow">ACCOUNT & VAULT</span>
-            <h2>Maan Patel</h2>
-            <p>Administrator • Local Device Owner</p>
+          <div className="avatar large">{userInitials}</div>
+          <div style={{ flex: 1 }}>
+            <span className="eyebrow">ACCOUNT</span>
+            <h2>{userName}</h2>
+            <p>Administrator • Local device owner</p>
           </div>
+          <button className="secondary" onClick={onEditProfile} style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+            <Icons.Pencil size={15} /> Edit Name
+          </button>
         </div>
       </Card>
 
+      {/* General Preferences */}
       <Card>
-        <h3>General Preferences</h3>
+        <h3>Appearance & Currency</h3>
         <div className="settingrow">
           <div>
-            <b>Currency Formatter</b>
-            <small>Choose your default display currency symbol.</small>
+            <b>Currency</b>
+            <small>Display currency across all screens.</small>
           </div>
           <select
-            style={{ width: "190px" }}
+            style={{ width: "180px" }}
             value={data.settings?.currency || "INR"}
             onChange={e => setData(d => ({ ...d, settings: { ...d.settings, currency: e.target.value } }))}
           >
@@ -2117,8 +2565,8 @@ function Settings({ data, setData, exportJSON, exportCSV, reset, notify, onOpenW
 
         <div className="settingrow" style={{ marginTop: "12px" }}>
           <div>
-            <b>Dark Theme</b>
-            <small>Toggle dark/light appearance across the app.</small>
+            <b>Dark mode</b>
+            <small>Switch between light and dark theme.</small>
           </div>
           <button
             className={"switch " + (data.settings?.dark ? "on" : "")}
@@ -2129,80 +2577,49 @@ function Settings({ data, setData, exportJSON, exportCSV, reset, notify, onOpenW
         </div>
       </Card>
 
-      {/* Version & Update Center */}
+      {/* Backup & Restore */}
       <Card>
-        <div className="cardhead">
-          <h3>App Version & Updates</h3>
-          <span className="brand-badge">Version {APP_VERSION}</span>
-        </div>
-        <p style={{ fontSize: "12.5px", color: "#667066", margin: "4px 0 14px" }}>
-          Vault Expense is an open-source, offline-first personal finance platform.
-        </p>
-        <div className="settingbuttons">
-          <button onClick={onOpenWhatsNew}>
-            <Icons.Sparkles size={15} color="#087f5b" /> What's New in v{APP_VERSION}
-          </button>
-          <button onClick={checkForUpdates} disabled={updateStatus === "checking"}>
-            <Icons.RefreshCw size={15} className={updateStatus === "checking" ? "spin" : ""} />
-            {updateStatus === "checking" ? "Checking GitHub..." : "Check for App Updates"}
-          </button>
-        </div>
-
-        {updateStatus === "latest" && (
-          <div style={{ marginTop: "12px", padding: "10px 14px", background: "#f0fdf4", border: "1px solid #bbf7d0", borderRadius: "10px", fontSize: "12px", color: "#166534" }}>
-            ✓ You are using the latest version (v{APP_VERSION}).
-          </div>
-        )}
-
-        {updateStatus === "available" && latestRelease && (
-          <div style={{ marginTop: "12px", padding: "12px 14px", background: "#eff6ff", border: "1px solid #bfdbfe", borderRadius: "10px", fontSize: "12px", color: "#1e40af" }}>
-            <b>🚀 Update Available: {latestRelease.tag_name}</b>
-            <p style={{ margin: "4px 0 8px" }}>{latestRelease.name || "A new release APK is available for download."}</p>
-            {latestRelease.html_url && (
-              <a
-                href={latestRelease.html_url}
-                target="_blank"
-                rel="noreferrer"
-                className="primary"
-                style={{ fontSize: "11px", padding: "5px 10px", textDecoration: "none", display: "inline-block" }}
-              >
-                View & Download APK →
-              </a>
-            )}
-          </div>
-        )}
-
-        {updateStatus === "error" && (
-          <div style={{ marginTop: "12px", padding: "10px 14px", background: "#fffbeb", border: "1px solid #fef3c7", borderRadius: "10px", fontSize: "12px", color: "#92400e" }}>
-            Could not reach GitHub Releases. Check your internet connection.
-          </div>
-        )}
-      </Card>
-
-      <Card>
-        <h3>Backup & Data Portability</h3>
+        <h3>Backup & Restore</h3>
         <div className="settingbuttons">
           <button onClick={exportJSON}>
-            <Icons.Download size={16} /> Export JSON Backup
+            <Icons.Download size={16} /> Export Backup
           </button>
           <label className="button">
-            <Icons.Upload size={16} /> Import JSON Backup
+            <Icons.Upload size={16} /> Import Backup
             <input type="file" accept=".json" onChange={importFile} />
           </label>
           <button onClick={exportCSV}>
-            <Icons.FileSpreadsheet size={16} /> Export CSV Ledger
+            <Icons.FileSpreadsheet size={16} /> Export CSV
           </button>
         </div>
+
+        <div style={{ marginTop: "14px", fontSize: "12.5px", color: "#667066" }}>
+          Last backup: <b>{lastBackup}</b>
+        </div>
+
         <p className="privacy">
-          🔒 <b>100% Private:</b> All financial records and receipts remain strictly within your device's local storage.
+          🔒 <b>Your financial data stays on this device.</b> No cloud, no external servers, no tracking.
         </p>
       </Card>
 
+      {/* About Screen */}
+      <Card>
+        <h3>About Expence Manager</h3>
+        <b style={{ fontSize: "15px", display: "block" }}>Expence Manager</b>
+        <p style={{ margin: "2px 0 8px", color: "#667066", fontSize: "13px" }}>
+          Track your money. Control your future.
+        </p>
+        <div style={{ fontSize: "12px", color: "#7b857b" }}>
+          Version {APP_VERSION} • Production Offline Finance Engine
+        </div>
+      </Card>
+
+      {/* Danger Zone */}
       <Card className="dangerbox">
         <h3>Danger Zone</h3>
-        <p>Permanently delete all transactions, receipts, custom categories, budgets, and debts.</p>
+        <p>Permanently delete all transactions, budgets, goals and settings from this device.</p>
         <button className="dangerbtn" onClick={reset}>
-          Clear All App Data
+          Reset Application
         </button>
       </Card>
     </div>
@@ -2232,7 +2649,7 @@ function Empty({ text }) {
     <div className="empty">
       <Icons.Inbox />
       <b>{text}</b>
-      <small>Start tracking transactions to populate this view.</small>
+      <small>Start tracking your money to see it here.</small>
     </div>
   );
 }
