@@ -23,7 +23,18 @@ dist-ssr
 *.sln
 *.sw?
 
-# Environment variables
+# Environment variables & secrets
 .env
 .env.*
 !.env.example
+*.jks
+*.keystore
+*.p12
+*.pem
+google-services.json
+
+# Local user data and exports
+kharcha-book-backup-*.json
+*.csv
+*.apk
+*.aab

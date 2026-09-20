@@ -178,6 +178,211 @@ function formatShortDate(dateStr) {
   }
 }
 
+function downloadBlob(blob, filename) {
+  try {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (err) {
+    console.error("Download failed:", err);
+  }
+}
+
+// ----------------------------------------------------
+// DATA SANITIZATION & INTEGRITY HELPERS
+// ----------------------------------------------------
+function isValidDateString(str) {
+  if (typeof str !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(str)) return false;
+  const d = new Date(str);
+  return !isNaN(d.getTime());
+}
+
+function sanitizeNumber(val, fallback = 0, min = 0, max = 1e12) {
+  const num = Number(val);
+  if (!isFinite(num) || isNaN(num) || num < min || num > max) return fallback;
+  return num;
+}
+
+function sanitizeString(str, fallback = "", maxLength = 250) {
+  if (typeof str !== "string") return fallback;
+  return str.trim().slice(0, maxLength);
+}
+
+function getTxSignature(t) {
+  if (!t) return "";
+  return `${t.date || ""}_${t.time || ""}_${Number(t.amount) || 0}_${t.type || ""}_${t.category || ""}_${(t.description || "").trim()}`;
+}
+
+function validateAndSanitizeBackup(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) {
+    throw new Error("Invalid backup: root must be a JSON object");
+  }
+
+  // Sanitize user profile
+  const rawUser = json.user || {};
+  const user = {
+    name: sanitizeString(rawUser.name, "Administrator", 50),
+    role: "Administrator",
+    onboarded: Boolean(rawUser.onboarded ?? true),
+    createdAt: isValidDateString(rawUser.createdAt) ? rawUser.createdAt : today()
+  };
+
+  // Sanitize categories
+  let categories = Array.isArray(json.categories) ? json.categories : [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS];
+  categories = categories.map(c => {
+    if (typeof c === "string") {
+      return { name: sanitizeString(c, "Other", 40), color: "#6b7280", type: "expense" };
+    }
+    return {
+      name: sanitizeString(c.name, "Other", 40),
+      color: sanitizeString(c.color, "#6b7280", 20),
+      type: c.type === "income" ? "income" : "expense"
+    };
+  });
+
+  // Sanitize transactions & remove internal duplicates within the backup itself
+  const rawTx = Array.isArray(json.transactions) ? json.transactions : [];
+  const transactions = [];
+  const seenSignatures = new Set();
+  const seenIds = new Set();
+
+  for (const t of rawTx) {
+    if (!t || typeof t !== "object") continue;
+    const amount = sanitizeNumber(t.amount, 0, 0.01, 1e12);
+    if (amount <= 0) continue;
+
+    const date = isValidDateString(t.date) ? t.date : today();
+    const type = t.type === "income" ? "income" : "expense";
+    const category = sanitizeString(t.category, type === "expense" ? "Other" : "Salary", 40);
+    const description = sanitizeString(t.description, "", 200);
+    const notes = sanitizeString(t.notes, "", 500);
+    const method = sanitizeString(t.method || t.paymentMethod, "Cash", 30);
+    const time = sanitizeString(t.time, "", 10);
+    const receipt = typeof t.receipt === "string" && t.receipt.startsWith("data:image/") ? t.receipt : "";
+
+    let id = sanitizeString(t.id, uid(), 50);
+    if (seenIds.has(id)) {
+      id = uid();
+    }
+    seenIds.add(id);
+
+    const sig = `${date}_${time}_${amount}_${type}_${category}_${description}`;
+    if (!seenSignatures.has(sig)) {
+      seenSignatures.add(sig);
+      transactions.push({
+        id,
+        type,
+        amount,
+        category,
+        date,
+        time,
+        method,
+        description,
+        notes,
+        receipt,
+        recurring: Boolean(t.recurring)
+      });
+    }
+  }
+
+  // Sanitize budgets
+  const rawBudgets = Array.isArray(json.budgets) ? json.budgets : [];
+  const budgets = rawBudgets
+    .filter(b => b && typeof b === "object" && sanitizeNumber(b.amount, 0, 1) > 0)
+    .map(b => ({
+      id: sanitizeString(b.id, uid(), 50),
+      category: sanitizeString(b.category, "Food", 40),
+      amount: sanitizeNumber(b.amount, 1000, 1),
+      month: sanitizeString(b.month, today().slice(0, 7), 10)
+    }));
+
+  // Sanitize goals
+  const rawGoals = Array.isArray(json.goals) ? json.goals : [];
+  const goals = rawGoals
+    .filter(g => g && typeof g === "object" && sanitizeNumber(g.target, 0, 1) > 0)
+    .map(g => ({
+      id: sanitizeString(g.id, uid(), 50),
+      name: sanitizeString(g.name, "Savings Goal", 50),
+      target: sanitizeNumber(g.target, 10000, 1),
+      saved: sanitizeNumber(g.saved, 0, 0)
+    }));
+
+  // Sanitize savings (strict non-negative number)
+  const savings = sanitizeNumber(json.savings, 0, 0);
+
+  // Sanitize debts
+  const rawDebts = Array.isArray(json.debts) ? json.debts : [];
+  const debts = rawDebts
+    .filter(d => d && typeof d === "object" && sanitizeNumber(d.amount, 0, 0.01) > 0)
+    .map(d => ({
+      id: sanitizeString(d.id, uid(), 50),
+      person: sanitizeString(d.person, "Friend", 50),
+      type: d.type === "borrowed" ? "borrowed" : "lent",
+      amount: sanitizeNumber(d.amount, 0, 0.01),
+      dueDate: isValidDateString(d.dueDate) ? d.dueDate : today(),
+      notes: sanitizeString(d.notes, "", 200),
+      settled: Boolean(d.settled),
+      createdAt: isValidDateString(d.createdAt) ? d.createdAt : today()
+    }));
+
+  // Sanitize recurring subscriptions
+  const rawRecurring = Array.isArray(json.recurring) ? json.recurring : [];
+  const recurring = rawRecurring
+    .filter(r => r && typeof r === "object" && sanitizeNumber(r.amount, 0, 0.01) > 0)
+    .map(r => {
+      const isExplicitIncome = r.type === "income" && (
+        (r.name && /salary|freelance|allowance|dividend|interest|stipend/i.test(r.name)) ||
+        (r.category && /salary|income|investment/i.test(r.category))
+      );
+      const finalType = isExplicitIncome ? "income" : "expense";
+      const freq = sanitizeString(r.frequency, "Monthly", 20);
+      const start = isValidDateString(r.startDate) ? r.startDate : today();
+      const next = isValidDateString(r.nextDueDate) ? r.nextDueDate : calculateNextDueDate(start, freq);
+
+      return {
+        id: sanitizeString(r.id, uid(), 50),
+        type: finalType,
+        name: sanitizeString(r.name, finalType === "expense" ? "Subscription" : "Income Source", 50),
+        amount: sanitizeNumber(r.amount, 0, 0.01),
+        category: sanitizeString(r.category, finalType === "expense" ? "Entertainment" : "Salary", 40),
+        method: sanitizeString(r.method, "UPI", 30),
+        frequency: freq,
+        startDate: start,
+        nextDueDate: next,
+        active: r.active !== false,
+        recurring: true
+      };
+    });
+
+  // Sanitize settings
+  const rawSettings = json.settings || {};
+  const settings = {
+    dark: Boolean(rawSettings.dark),
+    currency: CURRENCIES.some(c => c.code === rawSettings.currency) ? rawSettings.currency : "INR",
+    appLock: Boolean(rawSettings.appLock),
+    lastBackup: rawSettings.lastBackup ? String(rawSettings.lastBackup).slice(0, 30) : null
+  };
+
+  return {
+    user,
+    transactions,
+    categories,
+    budgets,
+    goals,
+    savings,
+    debts,
+    recurring,
+    settings,
+    appVersion: json.appVersion || APP_VERSION,
+    exportedAt: json.exportedAt || null
+  };
+}
+
 // ----------------------------------------------------
 // STORAGE SERVICE & ABSTRACTION
 // ----------------------------------------------------
@@ -187,83 +392,35 @@ const storageService = {
       const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem("expence-manager-data-v1");
       if (!raw) return null;
       const parsed = JSON.parse(raw);
-      if (!parsed) return null;
-
-      let cats = parsed.categories;
-      if (!Array.isArray(cats) || typeof cats[0] === "string") {
-        cats = [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS];
-      }
-
-      // Sanitize and migrate recurring items (Subscriptions are strictly EXPENSES by default)
-      const sanitizedRecurring = (Array.isArray(parsed.recurring) ? parsed.recurring : []).map(r => {
-        const isExplicitIncome = r.type === "income" && (
-          (r.name && /salary|freelance|allowance|dividend|interest|stipend/i.test(r.name)) ||
-          (r.category && /salary|income|investment/i.test(r.category))
-        );
-        const finalType = isExplicitIncome ? "income" : "expense";
-        const freq = r.frequency || "Monthly";
-        const start = r.startDate || today();
-        const next = r.nextDueDate || calculateNextDueDate(start, freq);
-
-        return {
-          id: r.id || uid(),
-          type: finalType,
-          name: r.name || (finalType === "expense" ? "Subscription" : "Income Source"),
-          amount: Number(r.amount) || 0,
-          category: r.category || (finalType === "expense" ? "Entertainment" : "Salary"),
-          method: r.method || "UPI",
-          frequency: freq,
-          startDate: start,
-          nextDueDate: next,
-          active: r.active !== false,
-          recurring: true
-        };
-      });
-
-      // Sanitize transactions
-      const sanitizedTransactions = (Array.isArray(parsed.transactions) ? parsed.transactions : []).map(t => {
-        let tType = t.type;
-        if (!tType) {
-          if (t.category && DEFAULT_INCOME_CATS.some(c => c.name.toLowerCase() === t.category.toLowerCase())) {
-            tType = "income";
-          } else {
-            tType = "expense";
-          }
-        }
-        return {
-          ...t,
-          type: tType,
-          amount: Number(t.amount) || 0,
-          method: t.method || t.paymentMethod || "UPI"
-        };
-      });
-
-      return {
-        user: parsed.user || { name: "", role: "Administrator", onboarded: false },
-        transactions: sanitizedTransactions,
-        categories: cats,
-        budgets: Array.isArray(parsed.budgets) ? parsed.budgets : [],
-        goals: Array.isArray(parsed.goals) ? parsed.goals : [],
-        savings: Number(parsed.savings) || 0,
-        debts: Array.isArray(parsed.debts) ? parsed.debts : [],
-        recurring: sanitizedRecurring,
-        settings: {
-          dark: false,
-          currency: "INR",
-          appLock: false,
-          lastBackup: null,
-          ...(parsed.settings || {})
-        }
-      };
+      if (!parsed || typeof parsed !== "object") return null;
+      return validateAndSanitizeBackup(parsed);
     } catch {
       return null;
     }
   },
   save(data) {
+    if (!data || typeof data !== "object") return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
     } catch (e) {
-      console.error("Storage error:", e);
+      if (e && (e.name === "QuotaExceededError" || e.code === 22 || e.code === 1014)) {
+        console.warn("Storage quota limit reached.");
+      }
+    }
+  },
+  createSafetyBackup(data) {
+    if (!data || typeof data !== "object") return false;
+    try {
+      const safetyKey = `kharcha-book-safety-${Date.now()}`;
+      localStorage.setItem(safetyKey, JSON.stringify(data));
+      // Keep at most 2 safety backups to prevent quota overflow
+      const keys = Object.keys(localStorage).filter(k => k.startsWith("kharcha-book-safety-")).sort();
+      while (keys.length > 2) {
+        localStorage.removeItem(keys.shift());
+      }
+      return true;
+    } catch {
+      return false;
     }
   },
   clear() {
@@ -636,6 +793,8 @@ function App() {
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showEditProfile, setShowEditProfile] = useState(false);
   const [showAddQuickModal, setShowAddQuickModal] = useState(false);
+  const [restoreCandidate, setRestoreCandidate] = useState(null);
+  const [showResetModal, setShowResetModal] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [month, setMonth] = useState(today().slice(0, 7));
@@ -663,7 +822,11 @@ function App() {
   useEffect(() => {
     if (Capacitor.isNativePlatform()) {
       const listener = CapApp.addListener("backButton", () => {
-        if (selectedReceipt) {
+        if (restoreCandidate) {
+          setRestoreCandidate(null);
+        } else if (showResetModal) {
+          setShowResetModal(false);
+        } else if (selectedReceipt) {
           setSelectedReceipt(null);
         } else if (editing) {
           setEditing(null);
@@ -683,7 +846,7 @@ function App() {
         listener.then(h => h.remove()).catch(() => {});
       };
     }
-  }, [page, editing, selectedReceipt, showMoreMenu, showAddQuickModal, showEditProfile]);
+  }, [page, editing, selectedReceipt, showMoreMenu, showAddQuickModal, showEditProfile, restoreCandidate, showResetModal]);
 
   const notify = text => setToast(text);
   useEffect(() => {
@@ -695,7 +858,7 @@ function App() {
 
   // Complete Onboarding
   const handleCompleteOnboarding = name => {
-    const finalName = name.trim() || "Maan Patel";
+    const finalName = sanitizeString(name, "Maan Patel", 50) || "Maan Patel";
     setData(d => ({
       ...d,
       user: {
@@ -767,32 +930,162 @@ function App() {
     }
   };
 
-  // Reset Application
-  const resetApplication = () => {
-    if (confirm("⚠️ Are you sure you want to RESET Kharcha Book? All transactions, budgets, goals, and profile data will be permanently cleared.")) {
-      storageService.clear();
-      setData({
-        user: { name: "", role: "Administrator", onboarded: false },
-        transactions: [],
-        categories: [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS],
-        budgets: [],
-        goals: [],
-        savings: 0,
-        debts: [],
-        recurring: [],
-        settings: { dark: false, currency: "INR", appLock: false, lastBackup: null }
-      });
-      setPage("dashboard");
+  // Safe Merge Restore (Duplicate Prevention)
+  const handleMergeRestore = candidate => {
+    if (!candidate || !candidate.sanitized) return;
+    const { sanitized } = candidate;
+
+    // Automatic safety snapshot of current data
+    storageService.createSafetyBackup(data);
+
+    // Merge transactions (skipping duplicates based on ID & content fingerprint)
+    const existingSignatures = new Set((data.transactions || []).map(getTxSignature));
+    const existingIds = new Set((data.transactions || []).map(x => x.id));
+
+    const newTransactions = [];
+    for (const t of sanitized.transactions) {
+      const sig = getTxSignature(t);
+      if (!existingIds.has(t.id) && !existingSignatures.has(sig)) {
+        newTransactions.push(t);
+      }
     }
+
+    // Merge categories
+    const existingCatNames = new Set((data.categories || []).map(c => (typeof c === "string" ? c : c.name).toLowerCase()));
+    const mergedCategories = [...(data.categories || [])];
+    for (const c of sanitized.categories) {
+      const name = typeof c === "string" ? c : c.name;
+      if (!existingCatNames.has(name.toLowerCase())) {
+        existingCatNames.add(name.toLowerCase());
+        mergedCategories.push(c);
+      }
+    }
+
+    // Merge budgets (avoid exact same category for same month)
+    const existingBudgetKeys = new Set((data.budgets || []).map(b => `${b.category}_${b.month || ""}`));
+    const mergedBudgets = [...(data.budgets || [])];
+    for (const b of sanitized.budgets) {
+      const key = `${b.category}_${b.month || ""}`;
+      if (!existingBudgetKeys.has(key)) {
+        existingBudgetKeys.add(key);
+        mergedBudgets.push(b);
+      }
+    }
+
+    // Merge goals
+    const existingGoalNames = new Set((data.goals || []).map(g => g.name.toLowerCase()));
+    const mergedGoals = [...(data.goals || [])];
+    for (const g of sanitized.goals) {
+      if (!existingGoalNames.has(g.name.toLowerCase())) {
+        existingGoalNames.add(g.name.toLowerCase());
+        mergedGoals.push(g);
+      }
+    }
+
+    // Merge debts
+    const existingDebtKeys = new Set((data.debts || []).map(d => `${d.person}_${d.amount}_${d.dueDate}`));
+    const mergedDebts = [...(data.debts || [])];
+    for (const d of sanitized.debts) {
+      const key = `${d.person}_${d.amount}_${d.dueDate}`;
+      if (!existingDebtKeys.has(key)) {
+        existingDebtKeys.add(key);
+        mergedDebts.push(d);
+      }
+    }
+
+    // Merge recurring
+    const existingRecKeys = new Set((data.recurring || []).map(r => `${r.name}_${r.amount}_${r.frequency}`));
+    const mergedRecurring = [...(data.recurring || [])];
+    for (const r of sanitized.recurring) {
+      const key = `${r.name}_${r.amount}_${r.frequency}`;
+      if (!existingRecKeys.has(key)) {
+        existingRecKeys.add(key);
+        mergedRecurring.push(r);
+      }
+    }
+
+    setData(d => ({
+      ...d,
+      transactions: [...newTransactions, ...(d.transactions || [])],
+      categories: mergedCategories,
+      budgets: mergedBudgets,
+      goals: mergedGoals,
+      debts: mergedDebts,
+      recurring: mergedRecurring,
+      savings: Math.max(Number(d.savings) || 0, Number(sanitized.savings) || 0),
+      settings: {
+        ...d.settings,
+        lastBackup: today()
+      }
+    }));
+
+    setRestoreCandidate(null);
+    notify(`Merged ${newTransactions.length} new transactions safely!`);
   };
 
-  // Export JSON Backup
+  // Safe Replace Restore
+  const handleReplaceRestore = candidate => {
+    if (!candidate || !candidate.sanitized) return;
+    const { sanitized } = candidate;
+
+    // Create safety snapshot before overwriting
+    storageService.createSafetyBackup(data);
+
+    setData({
+      user: sanitized.user,
+      transactions: sanitized.transactions,
+      categories: sanitized.categories,
+      budgets: sanitized.budgets,
+      goals: sanitized.goals,
+      savings: sanitized.savings,
+      debts: sanitized.debts,
+      recurring: sanitized.recurring,
+      settings: {
+        ...sanitized.settings,
+        lastBackup: today()
+      }
+    });
+
+    setRestoreCandidate(null);
+    notify("Kharcha Book restored successfully with safety snapshot created.");
+  };
+
+  // Reset Application
+  const handleConfirmReset = () => {
+    storageService.createSafetyBackup(data);
+    storageService.clear();
+    setData({
+      user: { name: "", role: "Administrator", onboarded: false },
+      transactions: [],
+      categories: [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS],
+      budgets: [],
+      goals: [],
+      savings: 0,
+      debts: [],
+      recurring: [],
+      settings: { dark: false, currency: "INR", appLock: false, lastBackup: null }
+    });
+    setShowResetModal(false);
+    setPage("dashboard");
+    notify("Application reset successfully.");
+  };
+
+  // Export JSON Backup (Versioned & Complete)
   const exportJSON = () => {
     const backupData = {
-      ...data,
-      appName: APP_NAME,
+      app: APP_NAME,
+      backupVersion: 1,
       exportedAt: new Date().toISOString(),
-      appVersion: APP_VERSION
+      appVersion: APP_VERSION,
+      user: data.user,
+      transactions: data.transactions,
+      categories: data.categories,
+      budgets: data.budgets,
+      goals: data.goals,
+      savings: data.savings,
+      debts: data.debts,
+      recurring: data.recurring,
+      settings: data.settings
     };
     const b = new Blob([JSON.stringify(backupData, null, 2)], { type: "application/json" });
     downloadBlob(b, `kharcha-book-backup-${today()}.json`);
@@ -1039,7 +1332,8 @@ function App() {
               setData={setData}
               exportJSON={exportJSON}
               exportCSV={exportCSV}
-              reset={resetApplication}
+              onShowRestorePreview={setRestoreCandidate}
+              onOpenResetModal={() => setShowResetModal(true)}
               notify={notify}
               onEditProfile={() => setShowEditProfile(true)}
             />
@@ -1194,6 +1488,25 @@ function App() {
         </Modal>
       )}
 
+      {/* Restore Backup Preview Modal */}
+      {restoreCandidate && (
+        <RestorePreviewModal
+          candidate={restoreCandidate}
+          onMerge={handleMergeRestore}
+          onReplace={handleReplaceRestore}
+          onClose={() => setRestoreCandidate(null)}
+        />
+      )}
+
+      {/* Danger Zone: 2-Step Reset Confirmation Modal */}
+      {showResetModal && (
+        <ResetConfirmationModal
+          onConfirm={handleConfirmReset}
+          onExportBackupFirst={exportJSON}
+          onClose={() => setShowResetModal(false)}
+        />
+      )}
+
       {/* Toast Notification */}
       {toast && <div className="toast">✓ {toast}</div>}
     </div>
@@ -1217,14 +1530,6 @@ function getPageTitle(p) {
     settings: "Settings"
   };
   return titles[p] || APP_NAME;
-}
-
-function downloadBlob(blob, name) {
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = name;
-  a.click();
-  URL.revokeObjectURL(a.href);
 }
 
 function Card({ children, className = "" }) {
@@ -1704,8 +2009,25 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
 
   const submit = e => {
     e.preventDefault();
-    if (Number(f.amount) <= 0 || !f.category || !f.date) return;
-    onSave({ ...f, type, id: initial?.id });
+    const num = parseFloat(f.amount);
+    if (!isFinite(num) || isNaN(num) || num <= 0 || num > 1e12) {
+      alert("Please enter a valid positive amount.");
+      return;
+    }
+    if (!f.category || !isValidDateString(f.date)) {
+      alert("Please select a valid category and date.");
+      return;
+    }
+    onSave({
+      ...f,
+      amount: num,
+      type,
+      id: initial?.id || uid(),
+      description: sanitizeString(f.description, "", 200),
+      notes: sanitizeString(f.notes, "", 500),
+      category: sanitizeString(f.category, type === "expense" ? "Other" : "Salary", 40),
+      method: sanitizeString(f.method, "UPI", 30)
+    });
   };
 
   return (
@@ -3163,27 +3485,172 @@ function CalendarView({ tx, money, onViewReceipt }) {
 }
 
 // ----------------------------------------------------
+// RESTORE PREVIEW MODAL
+// ----------------------------------------------------
+function RestorePreviewModal({ candidate, onMerge, onReplace, onClose }) {
+  if (!candidate) return null;
+  const { sanitized, newTxCount, dupTxCount } = candidate;
+
+  return (
+    <Modal onClose={onClose} title="Restore Backup Preview">
+      <div className="restore-preview">
+        <div className="backup-meta-banner">
+          <div>
+            <b>{APP_NAME} Backup File</b>
+            <small style={{ display: "block", color: "#667066" }}>
+              Exported: {sanitized.exportedAt ? formatShortDate(sanitized.exportedAt.slice(0, 10)) : "Unknown date"} • Version: {sanitized.appVersion || "2.0.0"}
+            </small>
+          </div>
+          <span className="badge-tag income" style={{ fontWeight: 700 }}>VALID BACKUP</span>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px", margin: "16px 0" }}>
+          <div className="preview-stat-card">
+            <span style={{ fontSize: "12px", color: "#667066" }}>Backup Transactions</span>
+            <b style={{ fontSize: "18px", display: "block", margin: "2px 0" }}>{sanitized.transactions.length} total</b>
+            <small style={{ color: "#0f9f6e", fontWeight: 600 }}>{newTxCount} new • {dupTxCount} already present</small>
+          </div>
+          <div className="preview-stat-card">
+            <span style={{ fontSize: "12px", color: "#667066" }}>Other Data Items</span>
+            <b style={{ fontSize: "18px", display: "block", margin: "2px 0" }}>
+              {(sanitized.budgets?.length || 0) + (sanitized.goals?.length || 0) + (sanitized.debts?.length || 0) + (sanitized.recurring?.length || 0)} items
+            </b>
+            <small style={{ color: "#667066" }}>
+              {sanitized.budgets?.length || 0} budgets, {sanitized.goals?.length || 0} goals, {sanitized.recurring?.length || 0} subs
+            </small>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: "12px", marginTop: "16px" }}>
+          <button
+            className="primary"
+            style={{ padding: "12px", display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "2px", textAlign: "left" }}
+            onClick={() => onMerge(candidate)}
+          >
+            <b>1. Merge Data (Recommended)</b>
+            <small style={{ opacity: 0.9 }}>
+              Adds {newTxCount} new transactions without duplicating existing records. Keeps all your current data safe.
+            </small>
+          </button>
+
+          <button
+            className="secondary"
+            style={{ padding: "12px", display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "2px", textAlign: "left", border: "1px solid #fecaca", background: "#fef2f2", color: "#b91c1c" }}
+            onClick={() => onReplace(candidate)}
+          >
+            <b>2. Replace All Existing Data</b>
+            <small style={{ color: "#991b1b" }}>
+              Replaces local data with backup. An automatic safety snapshot will be created before replacing.
+            </small>
+          </button>
+        </div>
+
+        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "16px" }}>
+          <button className="textbtn" onClick={onClose} style={{ color: "#667066" }}>
+            Cancel / Abort
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+// ----------------------------------------------------
+// DANGER ZONE: 2-STEP RESET CONFIRMATION MODAL
+// ----------------------------------------------------
+function ResetConfirmationModal({ onConfirm, onExportBackupFirst, onClose }) {
+  return (
+    <Modal onClose={onClose} title="⚠️ Reset Kharcha Book">
+      <div className="danger-modal-content">
+        <p style={{ color: "#b91c1c", fontWeight: 700, fontSize: "14.5px", margin: "0 0 10px" }}>
+          Are you sure you want to delete all financial data?
+        </p>
+        <p style={{ fontSize: "13px", color: "#4b554b", lineHeight: "1.5", margin: "0 0 16px" }}>
+          This will permanently delete all transactions, budgets, savings goals, debts, and custom settings from this device.
+        </p>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+          <button
+            className="secondary"
+            onClick={onExportBackupFirst}
+            style={{ padding: "12px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px", fontWeight: 700 }}
+          >
+            <Icons.Download size={16} /> Export Safety Backup First
+          </button>
+
+          <button
+            className="primary"
+            style={{ background: "#dc2626", color: "#fff", padding: "12px", fontWeight: 700 }}
+            onClick={onConfirm}
+          >
+            Permanently Delete Everything
+          </button>
+
+          <button
+            className="textbtn"
+            style={{ padding: "8px", textAlign: "center", color: "#667066" }}
+            onClick={onClose}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+// ----------------------------------------------------
 // SETTINGS
 // ----------------------------------------------------
-function Settings({ data, setData, exportJSON, exportCSV, reset, notify, onEditProfile }) {
+function Settings({ data, setData, exportJSON, exportCSV, onShowRestorePreview, onOpenResetModal, notify, onEditProfile }) {
+  const fileInputRef = useRef(null);
+
   const importFile = e => {
     const f = e.target.files?.[0];
     if (!f) return;
+
+    if (f.size > 25 * 1024 * 1024) {
+      alert("File is too large (maximum 25MB allowed for backup file).");
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
+
     const r = new FileReader();
     r.onload = () => {
       try {
-        const x = JSON.parse(r.result);
-        if (!x.transactions && !x.user) throw Error();
-        setData(d => ({
-          ...d,
-          ...x,
-          user: x.user || d.user,
-          transactions: Array.isArray(x.transactions) ? x.transactions : d.transactions
-        }));
-        notify("Kharcha Book Backup imported");
-      } catch {
-        notify("Invalid backup file");
+        const parsed = JSON.parse(r.result);
+        const sanitized = validateAndSanitizeBackup(parsed);
+
+        // Compute new vs duplicate transactions
+        const existingSignatures = new Set((data.transactions || []).map(getTxSignature));
+        const existingIds = new Set((data.transactions || []).map(x => x.id));
+
+        let newTxCount = 0;
+        let dupTxCount = 0;
+        for (const t of sanitized.transactions) {
+          const sig = getTxSignature(t);
+          if (existingIds.has(t.id) || existingSignatures.has(sig)) {
+            dupTxCount++;
+          } else {
+            newTxCount++;
+          }
+        }
+
+        const candidate = {
+          sanitized,
+          newTxCount,
+          dupTxCount
+        };
+
+        onShowRestorePreview(candidate);
+      } catch (err) {
+        notify("Invalid or corrupted backup file. Existing data was not modified.");
       }
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    };
+    r.onerror = () => {
+      notify("Failed to read backup file.");
+      if (fileInputRef.current) fileInputRef.current.value = "";
     };
     r.readAsText(f);
   };
@@ -3253,7 +3720,7 @@ function Settings({ data, setData, exportJSON, exportCSV, reset, notify, onEditP
           </button>
           <label className="button">
             <Icons.Upload size={16} /> Import Backup
-            <input type="file" accept=".json" onChange={importFile} />
+            <input ref={fileInputRef} type="file" accept=".json" onChange={importFile} />
           </label>
           <button onClick={exportCSV}>
             <Icons.FileSpreadsheet size={16} /> Export CSV
@@ -3291,7 +3758,7 @@ function Settings({ data, setData, exportJSON, exportCSV, reset, notify, onEditP
       <Card className="dangerbox">
         <h3>Danger Zone</h3>
         <p>Permanently delete all transactions, budgets, goals and settings from this device.</p>
-        <button className="dangerbtn" onClick={reset}>
+        <button className="dangerbtn" onClick={onOpenResetModal}>
           Reset Application
         </button>
       </Card>
