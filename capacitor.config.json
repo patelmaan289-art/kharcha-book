@@ -1,6 +1,6 @@
 {
   "appId": "com.vault.expense",
-  "appName": "Vault Expense",
+  "appName": "Kharcha Book",
   "webDir": "dist",
   "bundledWebRuntime": false,
   "server": {

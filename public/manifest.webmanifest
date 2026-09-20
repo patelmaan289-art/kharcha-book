@@ -1,9 +1,16 @@
 {
-  "name":"Expence Manager",
-  "short_name":"Expence Manager",
-  "start_url":"/",
-  "display":"standalone",
-  "background_color":"#f7faf7",
-  "theme_color":"#16a34a",
-  "icons":[]
+  "name": "Kharcha Book",
+  "short_name": "Kharcha Book",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#065f46",
+  "theme_color": "#0f9f6e",
+  "icons": [
+    {
+      "src": "/logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
 }

@@ -22,8 +22,9 @@ import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import "./styles.css";
 
+const APP_NAME = "Kharcha Book";
 const APP_VERSION = "2.0.0";
-const STORAGE_KEY = "expence-manager-data-v1";
+const STORAGE_KEY = "kharcha-book-data-v1";
 
 const DEFAULT_EXPENSE_CATS = [
   { name: "Food", color: "#f97316", type: "expense" },
@@ -80,7 +81,7 @@ function formatCurrency(n, currencyCode = "INR") {
 }
 
 function getInitials(name) {
-  if (!name || typeof name !== "string") return "MP";
+  if (!name || typeof name !== "string") return "KB";
   const parts = name.trim().split(" ").filter(Boolean);
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
@@ -92,12 +93,11 @@ function getInitials(name) {
 const storageService = {
   load() {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
+      const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem("expence-manager-data-v1");
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       if (!parsed) return null;
 
-      // Ensure categories migration
       let cats = parsed.categories;
       if (!Array.isArray(cats) || typeof cats[0] === "string") {
         cats = [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS];
@@ -133,6 +133,7 @@ const storageService = {
   clear() {
     try {
       localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem("expence-manager-data-v1");
     } catch {}
   }
 };
@@ -176,7 +177,7 @@ function compressImage(file, maxWidth = 900, maxHeight = 900, quality = 0.7) {
 function App() {
   const initial = storageService.load() || {
     user: { name: "", role: "Administrator", onboarded: false },
-    transactions: [], // ZERO SAMPLE TRANSACTIONS ON FRESH INSTALL
+    transactions: [], // ZERO FAKE DATA ON FRESH LAUNCH
     categories: [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS],
     budgets: [],
     goals: [],
@@ -262,7 +263,7 @@ function App() {
         createdAt: today()
       }
     }));
-    notify(`Welcome, ${finalName}!`);
+    notify(`Welcome to Kharcha Book, ${finalName}!`);
   };
 
   // Calculations
@@ -317,7 +318,7 @@ function App() {
 
   // Reset Application
   const resetApplication = () => {
-    if (confirm("⚠️ Are you sure you want to RESET the entire application? All transactions, budgets, goals, and profile data will be permanently cleared.")) {
+    if (confirm("⚠️ Are you sure you want to RESET Kharcha Book? All transactions, budgets, goals, and profile data will be permanently cleared.")) {
       storageService.clear();
       setData({
         user: { name: "", role: "Administrator", onboarded: false },
@@ -337,16 +338,17 @@ function App() {
   const exportJSON = () => {
     const backupData = {
       ...data,
+      appName: APP_NAME,
       exportedAt: new Date().toISOString(),
       appVersion: APP_VERSION
     };
     const b = new Blob([JSON.stringify(backupData, null, 2)], { type: "application/json" });
-    downloadBlob(b, `expence-manager-backup-${today()}.json`);
+    downloadBlob(b, `kharcha-book-backup-${today()}.json`);
     setData(d => ({
       ...d,
       settings: { ...d.settings, lastBackup: today() }
     }));
-    notify("Backup JSON exported");
+    notify("Kharcha Book Backup exported");
   };
 
   // Export CSV
@@ -369,7 +371,7 @@ function App() {
       [rows.map(r => r.map(v => `"${String(v ?? "").replaceAll('"', '""')}"`).join(",")).join("\n")],
       { type: "text/csv" }
     );
-    downloadBlob(b, `transactions-${today()}.csv`);
+    downloadBlob(b, `kharcha-book-${today()}.csv`);
     notify("CSV exported");
   };
 
@@ -391,7 +393,7 @@ function App() {
     ["reports", "📄 Reports", Icons.FileText],
     ["analytics", "Analytics", Icons.BarChart3],
     ["budgets", "Budgets", Icons.Target],
-    ["debts", "Debts (Khata)", Icons.Handshake],
+    ["debts", "Khata / Debts", Icons.Handshake],
     ["recurring", "Subscriptions", Icons.RefreshCw],
     ["categories", "Categories", Icons.Tags],
     ["goals", "Savings Goals", Icons.Trophy],
@@ -410,11 +412,11 @@ function App() {
       <aside className="sidebar">
         <div className="brand">
           <div className="logo">
-            <Icons.Wallet size={24} />
+            <img src="/logo.png" alt={APP_NAME} className="app-logo-img" />
           </div>
           <div>
             <div style={{ display: "flex", alignItems: "center" }}>
-              <b>Expence Manager</b>
+              <b>{APP_NAME}</b>
             </div>
             <small>Track your money.</small>
           </div>
@@ -648,7 +650,7 @@ function App() {
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px", padding: "10px 0" }}>
             {[
               ["budgets", "Monthly Budgets", Icons.Target],
-              ["debts", "Debts (Khata)", Icons.Handshake],
+              ["debts", "Khata / Debts", Icons.Handshake],
               ["recurring", "Subscriptions", Icons.RefreshCw],
               ["analytics", "Analytics Charts", Icons.BarChart3],
               ["categories", "Custom Categories", Icons.Tags],
@@ -681,7 +683,7 @@ function App() {
         </Modal>
       )}
 
-      {/* Edit Profile / Administrator Name Modal */}
+      {/* Edit Profile Modal */}
       {showEditProfile && (
         <EditProfileModal
           currentName={userName}
@@ -747,14 +749,14 @@ function getPageTitle(p) {
     reports: "Financial Reports",
     analytics: "Analytics",
     budgets: "Budgets",
-    debts: "Debts & Khata",
+    debts: "Khata & Debts",
     recurring: "Recurring",
     categories: "Categories",
     goals: "Savings Goals",
     calendar: "Calendar",
     settings: "Settings"
   };
-  return titles[p] || "Expence Manager";
+  return titles[p] || APP_NAME;
 }
 
 function downloadBlob(blob, name) {
@@ -784,10 +786,10 @@ function OnboardingScreen({ onComplete }) {
   return (
     <div className="onboarding-overlay">
       <div className="onboarding-card">
-        <div className="onboarding-logo">
-          <Icons.Wallet size={38} />
+        <div className="onboarding-logo" style={{ overflow: "hidden" }}>
+          <img src="/logo.png" alt={APP_NAME} className="app-logo-img" />
         </div>
-        <h1>Welcome to Expence Manager</h1>
+        <h1>Welcome to {APP_NAME}</h1>
         <p>Track your money. Control your future.</p>
 
         <form onSubmit={handleSubmit} className="onboarding-form">
@@ -864,7 +866,6 @@ function Dashboard({ balance, income, expense, tx, monthTx, month, setMonth, tot
 
   return (
     <>
-      {/* Month Selector on Dashboard */}
       <div className="monthpick" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <label style={{ display: "flex", alignItems: "center", gap: "8px" }}>
           <span>Month:</span>
@@ -889,7 +890,6 @@ function Dashboard({ balance, income, expense, tx, monthTx, month, setMonth, tot
         <Stat title="Savings" value={money(income - expense)} icon={Icons.PiggyBank} kind="save" />
       </div>
 
-      {/* Debts indicator if any */}
       {(totalLent > 0 || totalBorrowed > 0) && (
         <div className="grid2" style={{ marginBottom: "18px" }}>
           <Card className="stat">
@@ -934,7 +934,6 @@ function Dashboard({ balance, income, expense, tx, monthTx, month, setMonth, tot
         </button>
       </div>
 
-      {/* If No Transactions on fresh install, show dedicated friendly empty state */}
       {!hasTransactions ? (
         <Card style={{ padding: "40px 20px", textAlign: "center" }}>
           <div className="empty">
@@ -1375,7 +1374,6 @@ function Field({ label, children }) {
 function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
   const [selectedMonth, setSelectedMonth] = useState(today().slice(0, 7));
 
-  // Filter transactions for chosen month
   const monthTransactions = useMemo(() => {
     return tx.filter(x => x.date && x.date.startsWith(selectedMonth));
   }, [tx, selectedMonth]);
@@ -1385,7 +1383,6 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
   const monthSavings = monthIncome - monthExpense;
   const savingsRate = monthIncome > 0 ? Math.max(0, ((monthSavings / monthIncome) * 100)).toFixed(1) : "0.0";
 
-  // Category breakdown
   const categoryBreakdown = useMemo(() => {
     const map = {};
     monthTransactions
@@ -1396,17 +1393,14 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
     return Object.entries(map).sort((a, b) => b[1] - a[1]);
   }, [monthTransactions]);
 
-  // Insights
   const highestSpendingCat = categoryBreakdown.length ? categoryBreakdown[0] : null;
   const expensesList = monthTransactions.filter(x => x.type === "expense");
   const highestSingleExpense = expensesList.length ? Math.max(...expensesList.map(x => Number(x.amount))) : 0;
   const daysInMonth = new Date(Number(selectedMonth.slice(0, 4)), Number(selectedMonth.slice(5, 7)), 0).getDate() || 30;
   const avgDailyExpense = Math.round(monthExpense / daysInMonth);
 
-  // Month budgets for report
   const monthBudgets = (data.budgets || []).filter(b => b.month === selectedMonth || !b.month);
 
-  // Formatted Month Name
   const formattedMonthName = useMemo(() => {
     try {
       const [year, m] = selectedMonth.split("-");
@@ -1417,7 +1411,6 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
     }
   }, [selectedMonth]);
 
-  // Client-Side Offline jsPDF Generator
   const generatePDFDoc = () => {
     const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
     const curSymbol = CURRENCIES.find(c => c.code === currencyCode)?.symbol || "₹";
@@ -1429,7 +1422,7 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
     doc.setTextColor(255, 255, 255);
     doc.setFontSize(18);
     doc.setFont("helvetica", "bold");
-    doc.text("EXPENCE MANAGER", 14, 12);
+    doc.text(APP_NAME.toUpperCase(), 14, 12);
 
     doc.setFontSize(10);
     doc.setFont("helvetica", "normal");
@@ -1590,7 +1583,7 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
       doc.setFontSize(8);
       doc.setTextColor(150, 150, 150);
       doc.text(
-        `Expence Manager • 100% Offline & Private • Page ${i} of ${pageCount}`,
+        `${APP_NAME} • 100% Offline & Private • Page ${i} of ${pageCount}`,
         105,
         290,
         { align: "center" }
@@ -1600,11 +1593,10 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
     return doc;
   };
 
-  // Download PDF
   const handleDownloadPDF = () => {
     try {
       const doc = generatePDFDoc();
-      doc.save(`Expence-Report-${selectedMonth}.pdf`);
+      doc.save(`Kharcha-Book-Report-${selectedMonth}.pdf`);
       notify("PDF Report downloaded!");
     } catch (err) {
       console.error(err);
@@ -1612,20 +1604,19 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
     }
   };
 
-  // Share PDF
   const handleSharePDF = async () => {
     try {
-      const summaryText = `📊 Expence Manager Report (${formattedMonthName}) for ${userName}\n• Income: ${money(monthIncome)}\n• Expenses: ${money(monthExpense)}\n• Net Savings: ${money(monthSavings)} (${savingsRate}%)\n\nGenerated with Expence Manager Offline App.`;
+      const summaryText = `📊 ${APP_NAME} Report (${formattedMonthName}) for ${userName}\n• Income: ${money(monthIncome)}\n• Expenses: ${money(monthExpense)}\n• Net Savings: ${money(monthSavings)} (${savingsRate}%)\n\nGenerated with ${APP_NAME} Offline App.`;
       
       if (Capacitor.isNativePlatform()) {
         await Share.share({
-          title: `Financial Report - ${formattedMonthName}`,
+          title: `${APP_NAME} Report - ${formattedMonthName}`,
           text: summaryText,
           dialogTitle: "Share Monthly Financial Report"
         });
       } else if (navigator.share) {
         await navigator.share({
-          title: `Financial Report - ${formattedMonthName}`,
+          title: `${APP_NAME} Report - ${formattedMonthName}`,
           text: summaryText
         });
       } else {
@@ -1671,7 +1662,6 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
         </div>
       </Card>
 
-      {/* If No Data for Selected Month, show clear message without fake data */}
       {monthTransactions.length === 0 ? (
         <Card style={{ padding: "40px 20px", textAlign: "center", marginTop: "18px" }}>
           <div className="empty">
@@ -1683,11 +1673,10 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
           </div>
         </Card>
       ) : (
-        /* Professional On-Screen Financial Statement */
         <div className="statement-doc">
           <div className="statement-header">
             <div>
-              <h2 style={{ color: "#0f9f6e" }}>EXPENCE MANAGER</h2>
+              <h2 style={{ color: "#0f9f6e" }}>{APP_NAME.toUpperCase()}</h2>
               <p style={{ margin: "2px 0 0", color: "#4b554b", fontSize: "13px" }}>
                 Personal Finance Report • <b>{formattedMonthName}</b>
               </p>
@@ -1705,7 +1694,6 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
             </div>
           </div>
 
-          {/* Monthly KPI Summary */}
           <div className="statement-summary-pills">
             <div className="statement-pill">
               <span>TOTAL INCOME</span>
@@ -1725,7 +1713,6 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
             </div>
           </div>
 
-          {/* Monthly Insights */}
           <h4 style={{ margin: "18px 0 8px", fontSize: "14px" }}>Monthly Insights</h4>
           <div className="insight-boxes-grid">
             <div className="insight-box">
@@ -1746,7 +1733,6 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
             </div>
           </div>
 
-          {/* Category Breakdown */}
           {categoryBreakdown.length > 0 && (
             <div style={{ margin: "20px 0" }}>
               <h4 style={{ margin: "0 0 10px", fontSize: "14px" }}>Expense by Category</h4>
@@ -1772,7 +1758,6 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
             </div>
           )}
 
-          {/* Budgets Section in Report */}
           {monthBudgets.length > 0 && (
             <div style={{ margin: "20px 0" }}>
               <h4 style={{ margin: "0 0 10px", fontSize: "14px" }}>Monthly Budgets</h4>
@@ -1807,7 +1792,6 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
             </div>
           )}
 
-          {/* Itemized Transactions Table */}
           <h4 style={{ margin: "20px 0 8px", fontSize: "14px" }}>Itemized Transactions Ledger</h4>
           <table className="statement-table">
             <thead>
@@ -2101,7 +2085,7 @@ function Goals({ data, setData, notify, money }) {
 }
 
 // ----------------------------------------------------
-// DEBTS & KHATA
+// KHATA & DEBTS TRACKER
 // ----------------------------------------------------
 function DebtsView({ debts, setData, money, notify }) {
   const [person, setPerson] = useState("");
@@ -2164,7 +2148,7 @@ function DebtsView({ debts, setData, money, notify }) {
         <Stat title="Total Lent (To Receive)" value={money(totalLent)} icon={Icons.ArrowDownLeft} kind="income" />
         <Stat title="Total Borrowed (To Pay)" value={money(totalBorrowed)} icon={Icons.ArrowUpRight} kind="expense" />
         <Stat
-          title="Net Position"
+          title="Net Khata Position"
           value={(netDebt >= 0 ? "+" : "") + money(netDebt)}
           icon={Icons.Scale}
           kind={netDebt >= 0 ? "save" : "expense"}
@@ -2200,7 +2184,7 @@ function DebtsView({ debts, setData, money, notify }) {
           </div>
 
           <button className="primary" style={{ gridColumn: "1 / -1", padding: "12px" }} type="submit">
-            + Save Record
+            + Save Khata Record
           </button>
         </form>
       </Card>
@@ -2249,7 +2233,7 @@ function DebtsView({ debts, setData, money, notify }) {
             </Card>
           ))}
         </div>
-        {!filteredDebts.length && <Empty text="No debts or khata records in this filter." />}
+        {!filteredDebts.length && <Empty text="No khata or debt records in this filter." />}
       </div>
     </>
   );
@@ -2513,7 +2497,7 @@ function Settings({ data, setData, exportJSON, exportCSV, reset, notify, onEditP
           user: x.user || d.user,
           transactions: Array.isArray(x.transactions) ? x.transactions : d.transactions
         }));
-        notify("Backup imported");
+        notify("Kharcha Book Backup imported");
       } catch {
         notify("Invalid backup file");
       }
@@ -2604,11 +2588,17 @@ function Settings({ data, setData, exportJSON, exportCSV, reset, notify, onEditP
 
       {/* About Screen */}
       <Card>
-        <h3>About Expence Manager</h3>
-        <b style={{ fontSize: "15px", display: "block" }}>Expence Manager</b>
-        <p style={{ margin: "2px 0 8px", color: "#667066", fontSize: "13px" }}>
-          Track your money. Control your future.
-        </p>
+        <div style={{ display: "flex", alignItems: "center", gap: "12px", marginBottom: "12px" }}>
+          <div style={{ width: "48px", height: "48px", borderRadius: "14px", overflow: "hidden", boxShadow: "0 4px 12px rgba(15, 159, 110, 0.25)" }}>
+            <img src="/logo.png" alt={APP_NAME} className="app-logo-img" />
+          </div>
+          <div>
+            <h3 style={{ margin: 0, fontSize: "16px" }}>{APP_NAME}</h3>
+            <p style={{ margin: "2px 0 0", color: "#667066", fontSize: "13px" }}>
+              Track your money. Control your future.
+            </p>
+          </div>
+        </div>
         <div style={{ fontSize: "12px", color: "#7b857b" }}>
           Version {APP_VERSION} • Production Offline Finance Engine
         </div>
