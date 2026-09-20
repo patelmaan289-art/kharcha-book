@@ -307,6 +307,31 @@ function compressImage(file, maxWidth = 900, maxHeight = 900, quality = 0.7) {
   });
 }
 
+// Cached logo base64 loader
+let cachedLogoDataUrl = null;
+function getAppLogoBase64() {
+  if (cachedLogoDataUrl) return Promise.resolve(cachedLogoDataUrl);
+  return new Promise(resolve => {
+    const img = new Image();
+    img.crossOrigin = "Anonymous";
+    img.src = "/logo.png";
+    img.onload = () => {
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = img.naturalWidth || 200;
+        canvas.height = img.naturalHeight || 200;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        cachedLogoDataUrl = canvas.toDataURL("image/png");
+        resolve(cachedLogoDataUrl);
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+  });
+}
+
 // ----------------------------------------------------
 // PURE CLIENT-SIDE OFFLINE PDF GENERATOR
 // ----------------------------------------------------
@@ -316,7 +341,8 @@ function buildMonthlyPDFDocument({
   transactions,
   budgets,
   goals,
-  currencyCode
+  currencyCode,
+  logoBase64
 }) {
   const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
   const monthName = getMonthYearLabel(monthStr);
@@ -342,19 +368,30 @@ function buildMonthlyPDFDocument({
   doc.setFillColor(15, 159, 110);
   doc.rect(0, 0, 210, 32, "F");
 
+  // App Logo on Left Side
+  let textStartX = 14;
+  if (logoBase64) {
+    try {
+      doc.addImage(logoBase64, "PNG", 12, 4.5, 23, 23);
+      textStartX = 39;
+    } catch (e) {
+      console.warn("Logo add failed:", e);
+    }
+  }
+
   doc.setTextColor(255, 255, 255);
-  doc.setFontSize(18);
+  doc.setFontSize(17);
   doc.setFont("helvetica", "bold");
-  doc.text(APP_NAME.toUpperCase(), 14, 13);
+  doc.text(APP_NAME.toUpperCase(), textStartX, 12.5);
+
+  doc.setFontSize(9);
+  doc.setFont("helvetica", "normal");
+  doc.text("Personal Expense Manager", textStartX, 18.5);
+  doc.text(`Generated on: ${today()}`, 196, 18.5, { align: "right" });
 
   doc.setFontSize(10);
-  doc.setFont("helvetica", "normal");
-  doc.text("Personal Expense Manager", 14, 20);
-  doc.text(`Generated on: ${today()}`, 196, 20, { align: "right" });
-
-  doc.setFontSize(11);
   doc.setFont("helvetica", "bold");
-  doc.text(`MONTHLY FINANCIAL REPORT - ${monthName.toUpperCase()}`, 14, 27);
+  doc.text(`MONTHLY FINANCIAL REPORT - ${monthName.toUpperCase()}`, textStartX, 25.5);
 
   // 2. Report Details block
   doc.setTextColor(60, 60, 60);
@@ -1807,15 +1844,17 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
   const monthExpense = monthTransactions.filter(x => x.type === "expense").reduce((s, x) => s + Number(x.amount), 0);
   const monthSavings = monthIncome - monthExpense;
 
-  const handleGenerateReport = () => {
+  const handleGenerateReport = async () => {
     try {
+      const logoBase64 = await getAppLogoBase64();
       const doc = buildMonthlyPDFDocument({
         monthStr: selectedMonth,
         userName,
         transactions: tx,
         budgets: data.budgets,
         goals: data.goals,
-        currencyCode
+        currencyCode,
+        logoBase64
       });
 
       const blob = doc.output("blob");
