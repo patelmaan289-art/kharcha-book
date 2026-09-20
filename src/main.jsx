@@ -1678,13 +1678,6 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
   const [selectedMonth, setSelectedMonth] = useState(today().slice(0, 7));
   const [generatedResult, setGeneratedResult] = useState(null); // { doc, blobUrl, filename, monthName, income, expense, savings }
 
-  // Extract all distinct months with recorded transactions
-  const availableMonths = useMemo(() => {
-    const set = new Set((tx || []).map(x => x.date?.slice(0, 7)).filter(Boolean));
-    set.add(today().slice(0, 7));
-    return Array.from(set).sort().reverse();
-  }, [tx]);
-
   // Filter transactions for chosen month
   const monthTransactions = useMemo(() => {
     return (tx || []).filter(x => x.date && x.date.startsWith(selectedMonth));
@@ -1782,54 +1775,11 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
             />
           </Field>
 
-          <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
-            <button className="primary" onClick={handleGenerateReport} style={{ minHeight: "48px", fontSize: "14.5px" }}>
+          <div>
+            <button className="primary" onClick={handleGenerateReport} style={{ width: "100%", minHeight: "48px", fontSize: "15px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}>
               <Icons.FileText size={18} /> Generate PDF Report
             </button>
-            <button className="secondary" onClick={() => window.print()} style={{ minHeight: "48px" }}>
-              <Icons.Printer size={18} /> Print View
-            </button>
           </div>
-        </div>
-      </Card>
-
-      {/* Available Months Quick Cards */}
-      <Card style={{ marginTop: "18px" }}>
-        <h3>Recent Months</h3>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: "12px", marginTop: "12px" }}>
-          {availableMonths.map(m => {
-            const mCount = (tx || []).filter(x => x.date && x.date.startsWith(m)).length;
-            const isSelected = selectedMonth === m;
-            return (
-              <div
-                key={m}
-                style={{
-                  padding: "14px",
-                  borderRadius: "14px",
-                  border: isSelected ? "2px solid #0f9f6e" : "1px solid #e5ebe5",
-                  background: isSelected ? "#f0fdf4" : "#fbfdfb",
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center"
-                }}
-              >
-                <div>
-                  <b style={{ fontSize: "14px", display: "block" }}>{getMonthYearLabel(m)}</b>
-                  <small style={{ color: "#7b857b" }}>{mCount} transaction{mCount === 1 ? "" : "s"}</small>
-                </div>
-                <button
-                  className={isSelected ? "primary" : "secondary"}
-                  style={{ padding: "6px 12px", fontSize: "12px", minHeight: "34px" }}
-                  onClick={() => {
-                    setSelectedMonth(m);
-                    setTimeout(() => handleGenerateReport(), 50);
-                  }}
-                >
-                  Generate
-                </button>
-              </div>
-            );
-          })}
         </div>
       </Card>
 
