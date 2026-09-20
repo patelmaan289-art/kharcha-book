@@ -52,14 +52,14 @@ const DEFAULT_INCOME_CATS = [
 ];
 
 const CURRENCIES = [
-  { code: "INR", symbol: "₹", name: "Indian Rupee (₹)", locale: "en-IN" },
-  { code: "USD", symbol: "$", name: "US Dollar ($)", locale: "en-US" },
-  { code: "EUR", symbol: "€", name: "Euro (€)", locale: "de-DE" },
-  { code: "GBP", symbol: "£", name: "British Pound (£)", locale: "en-GB" },
-  { code: "AED", symbol: "AED", name: "UAE Dirham (AED)", locale: "ar-AE" },
-  { code: "JPY", symbol: "¥", name: "Japanese Yen (¥)", locale: "ja-JP" },
-  { code: "CAD", symbol: "CA$", name: "Canadian Dollar (CA$)", locale: "en-CA" },
-  { code: "AUD", symbol: "A$", name: "Australian Dollar (A$)", locale: "en-AU" }
+  { code: "INR", symbol: "₹", pdfSymbol: "Rs.", name: "Indian Rupee (₹)", locale: "en-IN" },
+  { code: "USD", symbol: "$", pdfSymbol: "$", name: "US Dollar ($)", locale: "en-US" },
+  { code: "EUR", symbol: "€", pdfSymbol: "EUR", name: "Euro (€)", locale: "de-DE" },
+  { code: "GBP", symbol: "£", pdfSymbol: "GBP", name: "British Pound (£)", locale: "en-GB" },
+  { code: "AED", symbol: "AED", pdfSymbol: "AED", name: "UAE Dirham (AED)", locale: "ar-AE" },
+  { code: "JPY", symbol: "¥", pdfSymbol: "JPY", name: "Japanese Yen (¥)", locale: "ja-JP" },
+  { code: "CAD", symbol: "CA$", pdfSymbol: "CA$", name: "Canadian Dollar (CA$)", locale: "en-CA" },
+  { code: "AUD", symbol: "A$", pdfSymbol: "A$", name: "Australian Dollar (A$)", locale: "en-AU" }
 ];
 
 const methods = ["Cash", "UPI", "Credit Card", "Debit Card", "Bank Transfer", "Net Banking", "Other"];
@@ -80,11 +80,46 @@ function formatCurrency(n, currencyCode = "INR") {
   }
 }
 
+function pdfMoney(n, currencyCode = "INR") {
+  const cur = CURRENCIES.find(c => c.code === currencyCode) || CURRENCIES[0];
+  const val = Number(n) || 0;
+  return `${cur.pdfSymbol} ${val.toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
+}
+
 function getInitials(name) {
   if (!name || typeof name !== "string") return "KB";
   const parts = name.trim().split(" ").filter(Boolean);
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+function getMonthYearLabel(monthStr) {
+  try {
+    const [y, m] = monthStr.split("-");
+    const date = new Date(Number(y), Number(m) - 1, 1);
+    return date.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+  } catch {
+    return monthStr;
+  }
+}
+
+function getPDFFilename(monthStr) {
+  try {
+    const [y, m] = monthStr.split("-");
+    const date = new Date(Number(y), Number(m) - 1, 1);
+    const monthName = date.toLocaleDateString("en-US", { month: "long" });
+    return `Kharcha-Book-${monthName}-${y}-Report.pdf`;
+  } catch {
+    return `Kharcha-Book-Report-${monthStr}.pdf`;
+  }
+}
+
+function applyAutoTable(doc, options) {
+  if (typeof autoTable === "function") {
+    autoTable(doc, options);
+  } else if (typeof doc.autoTable === "function") {
+    doc.autoTable(options);
+  }
 }
 
 // ----------------------------------------------------
@@ -172,12 +207,280 @@ function compressImage(file, maxWidth = 900, maxHeight = 900, quality = 0.7) {
 }
 
 // ----------------------------------------------------
+// PURE CLIENT-SIDE OFFLINE PDF GENERATOR
+// ----------------------------------------------------
+function buildMonthlyPDFDocument({
+  monthStr,
+  userName,
+  transactions,
+  budgets,
+  goals,
+  currencyCode
+}) {
+  const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+  const monthName = getMonthYearLabel(monthStr);
+
+  // Filter strictly for the selected month
+  const monthTx = (transactions || []).filter(x => x.date && x.date.startsWith(monthStr));
+  const income = monthTx.filter(x => x.type === "income").reduce((s, x) => s + Number(x.amount), 0);
+  const expense = monthTx.filter(x => x.type === "expense").reduce((s, x) => s + Number(x.amount), 0);
+  const netSavings = income - expense;
+  const savingsRate = income > 0 ? Math.max(0, ((netSavings / income) * 100)).toFixed(2) : "0.00";
+
+  // Category breakdown
+  const catMap = {};
+  monthTx
+    .filter(x => x.type === "expense")
+    .forEach(x => {
+      catMap[x.category] = (catMap[x.category] || 0) + Number(x.amount);
+    });
+  const catBreakdown = Object.entries(catMap).sort((a, b) => b[1] - a[1]);
+  const highestCat = catBreakdown.length ? catBreakdown[0] : null;
+
+  // 1. Header Banner (Solid Emerald)
+  doc.setFillColor(15, 159, 110);
+  doc.rect(0, 0, 210, 32, "F");
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFontSize(18);
+  doc.setFont("helvetica", "bold");
+  doc.text(APP_NAME.toUpperCase(), 14, 13);
+
+  doc.setFontSize(10);
+  doc.setFont("helvetica", "normal");
+  doc.text("Personal Expense Manager", 14, 20);
+  doc.text(`Generated on: ${today()}`, 196, 20, { align: "right" });
+
+  doc.setFontSize(11);
+  doc.setFont("helvetica", "bold");
+  doc.text(`MONTHLY FINANCIAL REPORT - ${monthName.toUpperCase()}`, 14, 27);
+
+  // 2. Report Details block
+  doc.setTextColor(60, 60, 60);
+  doc.setFontSize(10);
+  doc.setFont("helvetica", "normal");
+  doc.text(`Prepared for: ${userName || "Administrator"}`, 14, 40);
+  doc.text(`Report Period: ${monthName}`, 14, 46);
+  doc.text(`Status: Verified Local Offline Record`, 196, 40, { align: "right" });
+  doc.text(`Currency: ${currencyCode}`, 196, 46, { align: "right" });
+
+  // 3. Summary Section (KPI Cards / Grid Table)
+  applyAutoTable(doc, {
+    startY: 52,
+    head: [["TOTAL INCOME", "TOTAL EXPENSE", "NET SAVINGS", "SAVINGS RATE"]],
+    body: [[
+      pdfMoney(income, currencyCode),
+      pdfMoney(expense, currencyCode),
+      pdfMoney(netSavings, currencyCode),
+      `${savingsRate}%`
+    ]],
+    theme: "grid",
+    headStyles: { fillColor: [15, 159, 110], textColor: [255, 255, 255], fontStyle: "bold", halign: "center" },
+    bodyStyles: { fontStyle: "bold", halign: "center", fontSize: 11, cellPadding: 4 }
+  });
+
+  let currentY = (doc.lastAutoTable ? doc.lastAutoTable.finalY : 70) + 8;
+
+  // 4. Handle Empty Month Gracefully without breaking
+  if (monthTx.length === 0) {
+    doc.setFontSize(11);
+    doc.setFont("helvetica", "bold");
+    doc.setTextColor(180, 50, 50);
+    doc.text("No transactions were recorded for this month.", 14, currentY);
+    currentY += 8;
+
+    doc.setFontSize(9.5);
+    doc.setFont("helvetica", "normal");
+    doc.setTextColor(100, 100, 100);
+    doc.text(
+      "All financial metrics for this period are Rs. 0. Start recording daily expenses or income in Kharcha Book.",
+      14,
+      currentY
+    );
+  } else {
+    // 5. Monthly Insights
+    doc.setFontSize(11);
+    doc.setFont("helvetica", "bold");
+    doc.setTextColor(20, 40, 20);
+    doc.text("MONTHLY INSIGHTS", 14, currentY);
+    currentY += 6;
+
+    const insights = [
+      `Your total spending this month was ${pdfMoney(expense, currencyCode)}.`,
+      highestCat ? `${highestCat[0]} was your highest spending category (${pdfMoney(highestCat[1], currencyCode)}).` : "No category expenses logged.",
+      netSavings >= 0
+        ? `You saved ${pdfMoney(netSavings, currencyCode)} this month with a savings rate of ${savingsRate}%.`
+        : `Expenses exceeded income by ${pdfMoney(Math.abs(netSavings), currencyCode)} this month.`,
+      `Total of ${monthTx.length} transaction(s) were successfully processed.`
+    ];
+
+    insights.forEach(txt => {
+      doc.setFontSize(9);
+      doc.setFont("helvetica", "normal");
+      doc.setTextColor(70, 70, 70);
+      doc.text(`• ${txt}`, 16, currentY);
+      currentY += 5;
+    });
+
+    currentY += 3;
+
+    // 6. Expense Breakdown by Category Table
+    if (catBreakdown.length > 0) {
+      doc.setFontSize(11);
+      doc.setFont("helvetica", "bold");
+      doc.setTextColor(20, 40, 20);
+      doc.text("EXPENSE BREAKDOWN BY CATEGORY", 14, currentY);
+      currentY += 2;
+
+      const catRows = catBreakdown.map(([cat, amt]) => [
+        cat,
+        pdfMoney(amt, currencyCode),
+        `${Math.round((amt / (expense || 1)) * 100)}%`
+      ]);
+
+      applyAutoTable(doc, {
+        startY: currentY,
+        head: [["Category", "Amount", "Percentage"]],
+        body: catRows,
+        theme: "striped",
+        headStyles: { fillColor: [8, 127, 91], textColor: [255, 255, 255] },
+        styles: { fontSize: 8.5, cellPadding: 2.5 }
+      });
+
+      currentY = doc.lastAutoTable.finalY + 8;
+    }
+
+    // 7. Monthly Budget Section (if budgets exist)
+    const monthBudgets = (budgets || []).filter(b => !b.month || b.month === monthStr);
+    if (monthBudgets.length > 0) {
+      if (currentY > 230) {
+        doc.addPage();
+        currentY = 20;
+      }
+
+      doc.setFontSize(11);
+      doc.setFont("helvetica", "bold");
+      doc.setTextColor(20, 40, 20);
+      doc.text("BUDGET SUMMARY", 14, currentY);
+      currentY += 2;
+
+      const budgetRows = monthBudgets.map(b => {
+        const spent = monthTx
+          .filter(x => x.type === "expense" && x.category === b.category)
+          .reduce((s, x) => s + Number(x.amount), 0);
+        const remaining = b.amount - spent;
+        const status = remaining >= 0 ? "Within Budget" : "Exceeded";
+        return [
+          b.category,
+          pdfMoney(b.amount, currencyCode),
+          pdfMoney(spent, currencyCode),
+          remaining >= 0 ? pdfMoney(remaining, currencyCode) : `-${pdfMoney(Math.abs(remaining), currencyCode)}`,
+          status
+        ];
+      });
+
+      applyAutoTable(doc, {
+        startY: currentY,
+        head: [["Category", "Budget", "Spent", "Remaining", "Status"]],
+        body: budgetRows,
+        theme: "grid",
+        headStyles: { fillColor: [55, 65, 81] },
+        styles: { fontSize: 8.5, cellPadding: 2.5 }
+      });
+
+      currentY = doc.lastAutoTable.finalY + 8;
+    }
+
+    // 8. Savings Goals Section (if goals exist)
+    if (goals && goals.length > 0) {
+      if (currentY > 230) {
+        doc.addPage();
+        currentY = 20;
+      }
+
+      doc.setFontSize(11);
+      doc.setFont("helvetica", "bold");
+      doc.setTextColor(20, 40, 20);
+      doc.text("SAVINGS GOALS", 14, currentY);
+      currentY += 2;
+
+      const goalRows = goals.map(g => [
+        g.name,
+        pdfMoney(g.target, currencyCode),
+        pdfMoney(g.saved, currencyCode),
+        `${Math.min(100, Math.round((g.saved / (g.target || 1)) * 100))}%`
+      ]);
+
+      applyAutoTable(doc, {
+        startY: currentY,
+        head: [["Goal", "Target", "Saved", "Progress"]],
+        body: goalRows,
+        theme: "striped",
+        headStyles: { fillColor: [99, 102, 241] },
+        styles: { fontSize: 8.5, cellPadding: 2.5 }
+      });
+
+      currentY = doc.lastAutoTable.finalY + 8;
+    }
+
+    // 9. Itemized Transactions Table (with auto-pagination)
+    if (currentY > 220) {
+      doc.addPage();
+      currentY = 20;
+    }
+
+    doc.setFontSize(11);
+    doc.setFont("helvetica", "bold");
+    doc.setTextColor(20, 40, 20);
+    doc.text("ITEMIZED TRANSACTIONS", 14, currentY);
+    currentY += 2;
+
+    const txRows = monthTx.map(t => [
+      t.date,
+      t.description || t.notes || "-",
+      t.category,
+      t.method || "Cash",
+      t.type.toUpperCase(),
+      `${t.type === "expense" ? "-" : "+"} ${pdfMoney(t.amount, currencyCode)}`
+    ]);
+
+    applyAutoTable(doc, {
+      startY: currentY,
+      head: [["Date", "Description", "Category", "Payment", "Type", "Amount"]],
+      body: txRows,
+      theme: "striped",
+      headStyles: { fillColor: [15, 159, 110] },
+      styles: { fontSize: 8, cellPadding: 2.5 },
+      columnStyles: {
+        5: { halign: "right", fontStyle: "bold" }
+      }
+    });
+  }
+
+  // 10. Footer on each page
+  const totalPages = doc.internal.getNumberOfPages();
+  for (let i = 1; i <= totalPages; i++) {
+    doc.setPage(i);
+    doc.setFontSize(8);
+    doc.setTextColor(140, 140, 140);
+    doc.text(
+      `Kharcha Book • Personal Expense Manager | Generated offline | Page ${i} of ${totalPages}`,
+      105,
+      290,
+      { align: "center" }
+    );
+  }
+
+  return doc;
+}
+
+// ----------------------------------------------------
 // MAIN APP COMPONENT
 // ----------------------------------------------------
 function App() {
   const initial = storageService.load() || {
     user: { name: "", role: "Administrator", onboarded: false },
-    transactions: [], // ZERO FAKE DATA ON FRESH LAUNCH
+    transactions: [],
     categories: [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS],
     budgets: [],
     goals: [],
@@ -1369,466 +1672,223 @@ function Field({ label, children }) {
 }
 
 // ----------------------------------------------------
-// OFFLINE MONTHLY PDF FINANCIAL REPORTS
+// FULLY FIXED MONTH-WISE OFFLINE PDF FINANCIAL REPORTS
 // ----------------------------------------------------
 function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
   const [selectedMonth, setSelectedMonth] = useState(today().slice(0, 7));
+  const [generatedResult, setGeneratedResult] = useState(null); // { doc, blobUrl, filename, monthName, income, expense, savings }
 
+  // Extract all distinct months with recorded transactions
+  const availableMonths = useMemo(() => {
+    const set = new Set((tx || []).map(x => x.date?.slice(0, 7)).filter(Boolean));
+    set.add(today().slice(0, 7));
+    return Array.from(set).sort().reverse();
+  }, [tx]);
+
+  // Filter transactions for chosen month
   const monthTransactions = useMemo(() => {
-    return tx.filter(x => x.date && x.date.startsWith(selectedMonth));
+    return (tx || []).filter(x => x.date && x.date.startsWith(selectedMonth));
   }, [tx, selectedMonth]);
 
   const monthIncome = monthTransactions.filter(x => x.type === "income").reduce((s, x) => s + Number(x.amount), 0);
   const monthExpense = monthTransactions.filter(x => x.type === "expense").reduce((s, x) => s + Number(x.amount), 0);
   const monthSavings = monthIncome - monthExpense;
-  const savingsRate = monthIncome > 0 ? Math.max(0, ((monthSavings / monthIncome) * 100)).toFixed(1) : "0.0";
 
-  const categoryBreakdown = useMemo(() => {
-    const map = {};
-    monthTransactions
-      .filter(x => x.type === "expense")
-      .forEach(x => {
-        map[x.category] = (map[x.category] || 0) + Number(x.amount);
-      });
-    return Object.entries(map).sort((a, b) => b[1] - a[1]);
-  }, [monthTransactions]);
-
-  const highestSpendingCat = categoryBreakdown.length ? categoryBreakdown[0] : null;
-  const expensesList = monthTransactions.filter(x => x.type === "expense");
-  const highestSingleExpense = expensesList.length ? Math.max(...expensesList.map(x => Number(x.amount))) : 0;
-  const daysInMonth = new Date(Number(selectedMonth.slice(0, 4)), Number(selectedMonth.slice(5, 7)), 0).getDate() || 30;
-  const avgDailyExpense = Math.round(monthExpense / daysInMonth);
-
-  const monthBudgets = (data.budgets || []).filter(b => b.month === selectedMonth || !b.month);
-
-  const formattedMonthName = useMemo(() => {
+  const handleGenerateReport = () => {
     try {
-      const [year, m] = selectedMonth.split("-");
-      const d = new Date(Number(year), Number(m) - 1, 1);
-      return d.toLocaleDateString("en-US", { month: "long", year: "numeric" });
-    } catch {
-      return selectedMonth;
-    }
-  }, [selectedMonth]);
-
-  const generatePDFDoc = () => {
-    const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
-    const curSymbol = CURRENCIES.find(c => c.code === currencyCode)?.symbol || "₹";
-
-    // 1. Header Banner
-    doc.setFillColor(15, 159, 110);
-    doc.rect(0, 0, 210, 28, "F");
-
-    doc.setTextColor(255, 255, 255);
-    doc.setFontSize(18);
-    doc.setFont("helvetica", "bold");
-    doc.text(APP_NAME.toUpperCase(), 14, 12);
-
-    doc.setFontSize(10);
-    doc.setFont("helvetica", "normal");
-    doc.text("Personal Finance Report", 14, 18);
-
-    doc.setFontSize(9);
-    doc.text(`Generated on: ${today()}`, 196, 18, { align: "right" });
-
-    // 2. Report Details
-    doc.setTextColor(50, 50, 50);
-    doc.setFontSize(11);
-    doc.setFont("helvetica", "bold");
-    doc.text("Report Details", 14, 38);
-
-    doc.setFontSize(10);
-    doc.setFont("helvetica", "normal");
-    doc.text(`Prepared for: ${userName} (Administrator)`, 14, 45);
-    doc.text(`Report Period: ${formattedMonthName}`, 14, 51);
-    doc.text(`Currency: ${currencyCode} (${curSymbol})`, 14, 57);
-
-    // 3. Monthly Summary Table
-    autoTable(doc, {
-      startY: 63,
-      head: [["Total Income", "Total Expense", "Net Savings", "Savings Rate"]],
-      body: [[
-        `${curSymbol} ${monthIncome.toLocaleString()}`,
-        `${curSymbol} ${monthExpense.toLocaleString()}`,
-        `${curSymbol} ${monthSavings.toLocaleString()}`,
-        `${savingsRate}%`
-      ]],
-      theme: "grid",
-      headStyles: { fillColor: [15, 159, 110], textColor: 255, fontStyle: "bold" },
-      styles: { halign: "center", fontSize: 10, cellPadding: 4 }
-    });
-
-    let currentY = doc.lastAutoTable.finalY + 10;
-
-    // 4. Monthly Insights
-    doc.setFontSize(11);
-    doc.setFont("helvetica", "bold");
-    doc.text("Monthly Insights", 14, currentY);
-    currentY += 6;
-
-    const insightsBody = [
-      ["Highest Spending Category", highestSpendingCat ? `${highestSpendingCat[0]} (${curSymbol} ${highestSpendingCat[1].toLocaleString()})` : "N/A"],
-      ["Highest Single Expense", highestSingleExpense > 0 ? `${curSymbol} ${highestSingleExpense.toLocaleString()}` : "N/A"],
-      ["Average Daily Expense", `${curSymbol} ${avgDailyExpense.toLocaleString()}/day`],
-      ["Total Transactions", `${monthTransactions.length} records`]
-    ];
-
-    autoTable(doc, {
-      startY: currentY,
-      body: insightsBody,
-      theme: "plain",
-      styles: { fontSize: 9, cellPadding: 2.5 },
-      columnStyles: { 0: { fontStyle: "bold", width: 60 } }
-    });
-
-    currentY = doc.lastAutoTable.finalY + 8;
-
-    // 5. Category Breakdown
-    if (categoryBreakdown.length > 0) {
-      doc.setFontSize(11);
-      doc.setFont("helvetica", "bold");
-      doc.text("Expense by Category", 14, currentY);
-      currentY += 4;
-
-      const catBody = categoryBreakdown.map(([catName, amt]) => [
-        catName,
-        `${curSymbol} ${amt.toLocaleString()}`,
-        `${Math.round((amt / (monthExpense || 1)) * 100)}%`
-      ]);
-
-      autoTable(doc, {
-        startY: currentY,
-        head: [["Category", "Amount", "% of Total Expense"]],
-        body: catBody,
-        theme: "striped",
-        headStyles: { fillColor: [22, 101, 52] },
-        styles: { fontSize: 9 }
+      const doc = buildMonthlyPDFDocument({
+        monthStr: selectedMonth,
+        userName,
+        transactions: tx,
+        budgets: data.budgets,
+        goals: data.goals,
+        currencyCode
       });
 
-      currentY = doc.lastAutoTable.finalY + 8;
-    }
+      const blob = doc.output("blob");
+      const blobUrl = URL.createObjectURL(blob);
+      const filename = getPDFFilename(selectedMonth);
+      const monthName = getMonthYearLabel(selectedMonth);
 
-    // 6. Budgets in Report
-    if (monthBudgets.length > 0) {
-      if (currentY > 230) {
-        doc.addPage();
-        currentY = 20;
-      }
-      doc.setFontSize(11);
-      doc.setFont("helvetica", "bold");
-      doc.text("Monthly Budget Status", 14, currentY);
-      currentY += 4;
-
-      const budgetBody = monthBudgets.map(b => {
-        const spent = monthTransactions
-          .filter(x => x.type === "expense" && x.category === b.category)
-          .reduce((s, x) => s + Number(x.amount), 0);
-        const rem = b.amount - spent;
-        return [
-          b.category,
-          `${curSymbol} ${b.amount.toLocaleString()}`,
-          `${curSymbol} ${spent.toLocaleString()}`,
-          rem >= 0 ? `${curSymbol} ${rem.toLocaleString()}` : `⚠️ -${curSymbol} ${Math.abs(rem).toLocaleString()} (Exceeded)`
-        ];
+      setGeneratedResult({
+        doc,
+        blobUrl,
+        filename,
+        monthName,
+        income: monthIncome,
+        expense: monthExpense,
+        savings: monthSavings,
+        txCount: monthTransactions.length
       });
 
-      autoTable(doc, {
-        startY: currentY,
-        head: [["Category", "Budget Limit", "Spent", "Remaining"]],
-        body: budgetBody,
-        theme: "grid",
-        headStyles: { fillColor: [55, 65, 81] },
-        styles: { fontSize: 9 }
-      });
-
-      currentY = doc.lastAutoTable.finalY + 8;
-    }
-
-    // 7. Itemized Transactions Table
-    if (currentY > 220) {
-      doc.addPage();
-      currentY = 20;
-    }
-
-    doc.setFontSize(11);
-    doc.setFont("helvetica", "bold");
-    doc.text("Itemized Transactions Ledger", 14, currentY);
-    currentY += 4;
-
-    const txBody = monthTransactions.map(t => [
-      t.date,
-      t.description || t.notes || "-",
-      t.category,
-      t.method,
-      t.type.toUpperCase(),
-      `${t.type === "expense" ? "-" : "+"} ${curSymbol} ${Number(t.amount).toLocaleString()}`
-    ]);
-
-    autoTable(doc, {
-      startY: currentY,
-      head: [["Date", "Description", "Category", "Payment Method", "Type", "Amount"]],
-      body: txBody,
-      theme: "striped",
-      headStyles: { fillColor: [15, 159, 110] },
-      styles: { fontSize: 8.5, cellPadding: 3 },
-      columnStyles: {
-        5: { halign: "right", fontStyle: "bold" }
-      }
-    });
-
-    // Footer
-    const pageCount = doc.internal.getNumberOfPages();
-    for (let i = 1; i <= pageCount; i++) {
-      doc.setPage(i);
-      doc.setFontSize(8);
-      doc.setTextColor(150, 150, 150);
-      doc.text(
-        `${APP_NAME} • 100% Offline & Private • Page ${i} of ${pageCount}`,
-        105,
-        290,
-        { align: "center" }
-      );
-    }
-
-    return doc;
-  };
-
-  const handleDownloadPDF = () => {
-    try {
-      const doc = generatePDFDoc();
-      doc.save(`Kharcha-Book-Report-${selectedMonth}.pdf`);
-      notify("PDF Report downloaded!");
+      notify(`PDF Report for ${monthName} generated!`);
     } catch (err) {
-      console.error(err);
-      alert("Error generating PDF. Please try again.");
+      console.error("PDF generation failed:", err);
+      alert("Unable to generate report. Please try again.");
     }
   };
 
-  const handleSharePDF = async () => {
+  const handleDownload = () => {
+    if (!generatedResult) return;
     try {
-      const summaryText = `📊 ${APP_NAME} Report (${formattedMonthName}) for ${userName}\n• Income: ${money(monthIncome)}\n• Expenses: ${money(monthExpense)}\n• Net Savings: ${money(monthSavings)} (${savingsRate}%)\n\nGenerated with ${APP_NAME} Offline App.`;
-      
+      generatedResult.doc.save(generatedResult.filename);
+      notify("PDF Report downloaded!");
+    } catch {
+      downloadBlob(new Blob([generatedResult.doc.output("arraybuffer")], { type: "application/pdf" }), generatedResult.filename);
+    }
+  };
+
+  const handleShare = async () => {
+    if (!generatedResult) return;
+    try {
+      const summaryText = `📊 ${APP_NAME} Report (${generatedResult.monthName}) for ${userName}\n• Total Income: ${money(generatedResult.income)}\n• Total Expense: ${money(generatedResult.expense)}\n• Net Savings: ${money(generatedResult.savings)}\n\nGenerated with ${APP_NAME} Offline App.`;
+
       if (Capacitor.isNativePlatform()) {
         await Share.share({
-          title: `${APP_NAME} Report - ${formattedMonthName}`,
+          title: `${APP_NAME} - ${generatedResult.monthName}`,
           text: summaryText,
-          dialogTitle: "Share Monthly Financial Report"
+          dialogTitle: "Share Monthly Report"
         });
       } else if (navigator.share) {
         await navigator.share({
-          title: `${APP_NAME} Report - ${formattedMonthName}`,
+          title: `${APP_NAME} - ${generatedResult.monthName}`,
           text: summaryText
         });
       } else {
-        handleDownloadPDF();
+        handleDownload();
       }
     } catch {
-      handleDownloadPDF();
+      handleDownload();
     }
   };
 
   return (
     <>
-      <Card className="print-hide">
+      <Card>
         <div className="cardhead">
           <div>
-            <h3>Monthly Financial Reports</h3>
-            <small>Generate, preview, print and share offline PDF financial statements.</small>
+            <h3>Generate Monthly Report</h3>
+            <small>Select any month to generate a verified, 100% offline PDF financial statement.</small>
           </div>
-          {monthTransactions.length > 0 && (
-            <div className="pdf-btn-group">
-              <button className="primary" onClick={handleDownloadPDF} style={{ display: "inline-flex", gap: "6px" }}>
-                <Icons.Download size={16} /> Save PDF
-              </button>
-              <button className="secondary" onClick={handleSharePDF} style={{ display: "inline-flex", gap: "6px" }}>
-                <Icons.Share2 size={16} /> Share
-              </button>
-              <button className="secondary" onClick={() => window.print()} style={{ display: "inline-flex", gap: "6px" }}>
-                <Icons.Printer size={16} /> Print
-              </button>
-            </div>
-          )}
         </div>
 
-        <div className="monthpick" style={{ marginTop: "16px" }}>
-          <label style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-            <span>Select Report Month:</span>
+        <div style={{ marginTop: "18px", display: "flex", flexDirection: "column", gap: "16px" }}>
+          <Field label="Select Month">
             <input
               type="month"
+              style={{ height: "48px", fontSize: "15px" }}
               value={selectedMonth}
               onChange={e => setSelectedMonth(e.target.value)}
             />
-          </label>
+          </Field>
+
+          <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
+            <button className="primary" onClick={handleGenerateReport} style={{ minHeight: "48px", fontSize: "14.5px" }}>
+              <Icons.FileText size={18} /> Generate PDF Report
+            </button>
+            <button className="secondary" onClick={() => window.print()} style={{ minHeight: "48px" }}>
+              <Icons.Printer size={18} /> Print View
+            </button>
+          </div>
         </div>
       </Card>
 
-      {monthTransactions.length === 0 ? (
-        <Card style={{ padding: "40px 20px", textAlign: "center", marginTop: "18px" }}>
-          <div className="empty">
-            <Icons.FileX size={44} />
-            <b>No financial data available for this month.</b>
-            <small>
-              Add transactions first to generate a professional monthly report.
-            </small>
-          </div>
-        </Card>
-      ) : (
-        <div className="statement-doc">
-          <div className="statement-header">
-            <div>
-              <h2 style={{ color: "#0f9f6e" }}>{APP_NAME.toUpperCase()}</h2>
-              <p style={{ margin: "2px 0 0", color: "#4b554b", fontSize: "13px" }}>
-                Personal Finance Report • <b>{formattedMonthName}</b>
-              </p>
-              <small style={{ color: "#7b857b" }}>
-                Prepared for: <b>{userName}</b> (Administrator) • Generated on {today()}
-              </small>
-            </div>
-            <div style={{ textAlign: "right" }}>
-              <span className="brand-badge" style={{ fontSize: "11px", padding: "4px 8px" }}>
-                OFFLINE CERTIFIED
-              </span>
-              <div style={{ fontSize: "11px", color: "#7b857b", marginTop: "4px" }}>
-                Currency: {currencyCode}
+      {/* Available Months Quick Cards */}
+      <Card style={{ marginTop: "18px" }}>
+        <h3>Recent Months</h3>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: "12px", marginTop: "12px" }}>
+          {availableMonths.map(m => {
+            const mCount = (tx || []).filter(x => x.date && x.date.startsWith(m)).length;
+            const isSelected = selectedMonth === m;
+            return (
+              <div
+                key={m}
+                style={{
+                  padding: "14px",
+                  borderRadius: "14px",
+                  border: isSelected ? "2px solid #0f9f6e" : "1px solid #e5ebe5",
+                  background: isSelected ? "#f0fdf4" : "#fbfdfb",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center"
+                }}
+              >
+                <div>
+                  <b style={{ fontSize: "14px", display: "block" }}>{getMonthYearLabel(m)}</b>
+                  <small style={{ color: "#7b857b" }}>{mCount} transaction{mCount === 1 ? "" : "s"}</small>
+                </div>
+                <button
+                  className={isSelected ? "primary" : "secondary"}
+                  style={{ padding: "6px 12px", fontSize: "12px", minHeight: "34px" }}
+                  onClick={() => {
+                    setSelectedMonth(m);
+                    setTimeout(() => handleGenerateReport(), 50);
+                  }}
+                >
+                  Generate
+                </button>
               </div>
-            </div>
-          </div>
-
-          <div className="statement-summary-pills">
-            <div className="statement-pill">
-              <span>TOTAL INCOME</span>
-              <b style={{ color: "#0f9f6e" }}>{money(monthIncome)}</b>
-            </div>
-            <div className="statement-pill">
-              <span>TOTAL EXPENSE</span>
-              <b style={{ color: "#ef4444" }}>{money(monthExpense)}</b>
-            </div>
-            <div className="statement-pill">
-              <span>SAVINGS</span>
-              <b style={{ color: monthSavings >= 0 ? "#0f9f6e" : "#ef4444" }}>{money(monthSavings)}</b>
-            </div>
-            <div className="statement-pill">
-              <span>SAVINGS RATE</span>
-              <b style={{ color: "#6366f1" }}>{savingsRate}%</b>
-            </div>
-          </div>
-
-          <h4 style={{ margin: "18px 0 8px", fontSize: "14px" }}>Monthly Insights</h4>
-          <div className="insight-boxes-grid">
-            <div className="insight-box">
-              <span>Highest Spending Category</span>
-              <b>{highestSpendingCat ? highestSpendingCat[0] : "N/A"}</b>
-            </div>
-            <div className="insight-box">
-              <span>Highest Single Expense</span>
-              <b>{highestSingleExpense > 0 ? money(highestSingleExpense) : "N/A"}</b>
-            </div>
-            <div className="insight-box">
-              <span>Average Daily Expense</span>
-              <b>{money(avgDailyExpense)}</b>
-            </div>
-            <div className="insight-box">
-              <span>Total Transactions</span>
-              <b>{monthTransactions.length}</b>
-            </div>
-          </div>
-
-          {categoryBreakdown.length > 0 && (
-            <div style={{ margin: "20px 0" }}>
-              <h4 style={{ margin: "0 0 10px", fontSize: "14px" }}>Expense by Category</h4>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px, 1fr))", gap: "10px" }}>
-                {categoryBreakdown.map(([name, val]) => (
-                  <div
-                    key={name}
-                    style={{
-                      padding: "10px 14px",
-                      background: "#f9fbf9",
-                      borderRadius: "10px",
-                      border: "1px solid #edf0ed",
-                      fontSize: "12.5px"
-                    }}
-                  >
-                    <div style={{ color: "#667066" }}>{name}</div>
-                    <b>
-                      {money(val)} ({Math.round((val / (monthExpense || 1)) * 100)}%)
-                    </b>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {monthBudgets.length > 0 && (
-            <div style={{ margin: "20px 0" }}>
-              <h4 style={{ margin: "0 0 10px", fontSize: "14px" }}>Monthly Budgets</h4>
-              <table className="statement-table">
-                <thead>
-                  <tr>
-                    <th>Category</th>
-                    <th>Budget Limit</th>
-                    <th>Spent</th>
-                    <th>Remaining</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {monthBudgets.map(b => {
-                    const spent = monthTransactions
-                      .filter(x => x.type === "expense" && x.category === b.category)
-                      .reduce((s, x) => s + Number(x.amount), 0);
-                    const rem = b.amount - spent;
-                    return (
-                      <tr key={b.id}>
-                        <td><b>{b.category}</b></td>
-                        <td>{money(b.amount)}</td>
-                        <td>{money(spent)}</td>
-                        <td style={{ color: rem < 0 ? "#ef4444" : "#0f9f6e", fontWeight: 700 }}>
-                          {rem < 0 ? `⚠️ -${money(Math.abs(rem))} (Exceeded)` : money(rem)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          <h4 style={{ margin: "20px 0 8px", fontSize: "14px" }}>Itemized Transactions Ledger</h4>
-          <table className="statement-table">
-            <thead>
-              <tr>
-                <th>Date</th>
-                <th>Description</th>
-                <th>Category</th>
-                <th>Payment Method</th>
-                <th>Type</th>
-                <th style={{ textAlign: "right" }}>Amount</th>
-              </tr>
-            </thead>
-            <tbody>
-              {monthTransactions.map(t => (
-                <tr key={t.id}>
-                  <td>{t.date}</td>
-                  <td>{t.description || t.notes || "-"}</td>
-                  <td><b>{t.category}</b></td>
-                  <td>{t.method}</td>
-                  <td style={{ color: t.type === "expense" ? "#ef4444" : "#0f9f6e", fontWeight: 700 }}>
-                    {t.type.toUpperCase()}
-                  </td>
-                  <td
-                    style={{
-                      textAlign: "right",
-                      fontWeight: 800,
-                      color: t.type === "expense" ? "#ef4444" : "#0f9f6e"
-                    }}
-                  >
-                    {t.type === "expense" ? "-" : "+"}
-                    {money(t.amount)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+            );
+          })}
         </div>
+      </Card>
+
+      {/* Generated Report Success Modal */}
+      {generatedResult && (
+        <Modal onClose={() => setGeneratedResult(null)} title="Report Generated Successfully">
+          <div style={{ textAlign: "center", padding: "10px 0" }}>
+            <div style={{ width: "56px", height: "56px", borderRadius: "16px", background: "#e5f7f0", color: "#087f5b", display: "grid", placeItems: "center", margin: "0 auto 12px" }}>
+              <Icons.FileCheck size={32} />
+            </div>
+
+            <h3 style={{ margin: "0 0 4px", fontSize: "18px" }}>{generatedResult.monthName} Report</h3>
+            <p style={{ margin: "0 0 16px", color: "#667066", fontSize: "13px" }}>
+              File: <b>{generatedResult.filename}</b>
+            </p>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "10px", margin: "16px 0", textAlign: "left" }}>
+              <div style={{ padding: "10px 12px", background: "#f8faf8", borderRadius: "10px", border: "1px solid #edf0ed" }}>
+                <small style={{ color: "#7b857b", display: "block", fontSize: "11px" }}>INCOME</small>
+                <b style={{ color: "#0f9f6e", fontSize: "15px" }}>{money(generatedResult.income)}</b>
+              </div>
+              <div style={{ padding: "10px 12px", background: "#f8faf8", borderRadius: "10px", border: "1px solid #edf0ed" }}>
+                <small style={{ color: "#7b857b", display: "block", fontSize: "11px" }}>EXPENSE</small>
+                <b style={{ color: "#ef4444", fontSize: "15px" }}>{money(generatedResult.expense)}</b>
+              </div>
+              <div style={{ padding: "10px 12px", background: "#f8faf8", borderRadius: "10px", border: "1px solid #edf0ed" }}>
+                <small style={{ color: "#7b857b", display: "block", fontSize: "11px" }}>SAVINGS</small>
+                <b style={{ color: generatedResult.savings >= 0 ? "#0f9f6e" : "#ef4444", fontSize: "15px" }}>
+                  {money(generatedResult.savings)}
+                </b>
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px", marginTop: "20px" }}>
+              <a
+                href={generatedResult.blobUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="secondary"
+                style={{ textDecoration: "none", display: "flex", alignItems: "center", justifyContent: "center", gap: "6px", minHeight: "46px" }}
+              >
+                <Icons.Eye size={18} /> Preview PDF
+              </a>
+
+              <button className="primary" onClick={handleDownload} style={{ minHeight: "46px" }}>
+                <Icons.Download size={18} /> Download PDF
+              </button>
+            </div>
+
+            <div style={{ display: "flex", gap: "10px", marginTop: "10px" }}>
+              <button className="secondary" style={{ flex: 1, minHeight: "44px" }} onClick={handleShare}>
+                <Icons.Share2 size={16} /> Share Report
+              </button>
+              <button className="secondary" style={{ flex: 1, minHeight: "44px" }} onClick={() => setGeneratedResult(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </Modal>
       )}
     </>
   );
