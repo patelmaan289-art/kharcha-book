@@ -122,6 +122,62 @@ function applyAutoTable(doc, options) {
   }
 }
 
+function calculateNextDueDate(startDate, frequency) {
+  try {
+    const base = new Date(startDate || today());
+    if (isNaN(base.getTime())) return today();
+    const next = new Date(base);
+    const freq = (frequency || "Monthly").toLowerCase();
+
+    if (freq === "daily") {
+      next.setDate(next.getDate() + 1);
+    } else if (freq === "weekly") {
+      next.setDate(next.getDate() + 7);
+    } else if (freq === "yearly") {
+      next.setFullYear(next.getFullYear() + 1);
+    } else {
+      // Monthly
+      next.setMonth(next.getMonth() + 1);
+    }
+    return next.toISOString().slice(0, 10);
+  } catch {
+    return today();
+  }
+}
+
+function advanceNextDueDate(currentDueDate, frequency) {
+  try {
+    const base = new Date(currentDueDate || today());
+    if (isNaN(base.getTime())) return today();
+    const next = new Date(base);
+    const freq = (frequency || "Monthly").toLowerCase();
+
+    if (freq === "daily") {
+      next.setDate(next.getDate() + 1);
+    } else if (freq === "weekly") {
+      next.setDate(next.getDate() + 7);
+    } else if (freq === "yearly") {
+      next.setFullYear(next.getFullYear() + 1);
+    } else {
+      next.setMonth(next.getMonth() + 1);
+    }
+    return next.toISOString().slice(0, 10);
+  } catch {
+    return today();
+  }
+}
+
+function formatShortDate(dateStr) {
+  if (!dateStr) return "-";
+  try {
+    const [y, m, d] = dateStr.split("-");
+    const date = new Date(Number(y), Number(m) - 1, Number(d));
+    return date.toLocaleDateString("en-US", { day: "numeric", month: "short", year: "numeric" });
+  } catch {
+    return dateStr;
+  }
+}
+
 // ----------------------------------------------------
 // STORAGE SERVICE & ABSTRACTION
 // ----------------------------------------------------
@@ -138,14 +194,58 @@ const storageService = {
         cats = [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS];
       }
 
+      // Sanitize and migrate recurring items (Subscriptions are strictly EXPENSES by default)
+      const sanitizedRecurring = (Array.isArray(parsed.recurring) ? parsed.recurring : []).map(r => {
+        const isExplicitIncome = r.type === "income" && (
+          (r.name && /salary|freelance|allowance|dividend|interest|stipend/i.test(r.name)) ||
+          (r.category && /salary|income|investment/i.test(r.category))
+        );
+        const finalType = isExplicitIncome ? "income" : "expense";
+        const freq = r.frequency || "Monthly";
+        const start = r.startDate || today();
+        const next = r.nextDueDate || calculateNextDueDate(start, freq);
+
+        return {
+          id: r.id || uid(),
+          type: finalType,
+          name: r.name || (finalType === "expense" ? "Subscription" : "Income Source"),
+          amount: Number(r.amount) || 0,
+          category: r.category || (finalType === "expense" ? "Entertainment" : "Salary"),
+          method: r.method || "UPI",
+          frequency: freq,
+          startDate: start,
+          nextDueDate: next,
+          active: r.active !== false,
+          recurring: true
+        };
+      });
+
+      // Sanitize transactions
+      const sanitizedTransactions = (Array.isArray(parsed.transactions) ? parsed.transactions : []).map(t => {
+        let tType = t.type;
+        if (!tType) {
+          if (t.category && DEFAULT_INCOME_CATS.some(c => c.name.toLowerCase() === t.category.toLowerCase())) {
+            tType = "income";
+          } else {
+            tType = "expense";
+          }
+        }
+        return {
+          ...t,
+          type: tType,
+          amount: Number(t.amount) || 0,
+          method: t.method || t.paymentMethod || "UPI"
+        };
+      });
+
       return {
         user: parsed.user || { name: "", role: "Administrator", onboarded: false },
-        transactions: Array.isArray(parsed.transactions) ? parsed.transactions : [],
+        transactions: sanitizedTransactions,
         categories: cats,
         budgets: Array.isArray(parsed.budgets) ? parsed.budgets : [],
         goals: Array.isArray(parsed.goals) ? parsed.goals : [],
         debts: Array.isArray(parsed.debts) ? parsed.debts : [],
-        recurring: Array.isArray(parsed.recurring) ? parsed.recurring : [],
+        recurring: sanitizedRecurring,
         settings: {
           dark: false,
           currency: "INR",
@@ -597,8 +697,16 @@ function App() {
 
   // Transaction Actions
   const addTx = t => {
-    setData(d => ({ ...d, transactions: [{ ...t, id: uid() }, ...(d.transactions || [])] }));
-    notify(t.type === "expense" ? "Expense added" : "Income added");
+    const finalType = t.type === "income" ? "income" : "expense";
+    const record = {
+      ...t,
+      id: t.id || uid(),
+      type: finalType,
+      amount: Number(t.amount) || 0,
+      method: t.method || t.paymentMethod || "UPI"
+    };
+    setData(d => ({ ...d, transactions: [record, ...(d.transactions || [])] }));
+    notify(finalType === "expense" ? "Expense added" : "Income added");
     setShowAddQuickModal(false);
     setPage("transactions");
   };
@@ -871,7 +979,14 @@ function App() {
           {page === "goals" && <Goals data={data} setData={setData} notify={notify} money={money} />}
 
           {page === "recurring" && (
-            <Recurring data={data} setData={setData} notify={notify} money={money} onLogPayment={addTx} />
+            <Recurring
+              data={data}
+              setData={setData}
+              notify={notify}
+              money={money}
+              onLogPayment={addTx}
+              categories={data.categories || []}
+            />
           )}
 
           {page === "calendar" && <CalendarView tx={tx} money={money} onViewReceipt={setSelectedReceipt} />}
@@ -2386,81 +2501,395 @@ function CategoriesManager({ categories, setData, notify, tx }) {
 }
 
 // ----------------------------------------------------
-// SUBSCRIPTIONS & RECURRING
+// SUBSCRIPTIONS & RECURRING TRANSACTIONS
 // ----------------------------------------------------
-function Recurring({ data, setData, notify, money, onLogPayment }) {
-  const [name, setName] = useState("Monthly Rent");
-  const [amount, setAmount] = useState("");
+function Recurring({ data, setData, notify, money, onLogPayment, categories = [] }) {
+  const [tab, setTab] = useState("expense"); // "expense" (Subscriptions) or "income" (Recurring Income)
+  const [name, setName] = useState("Netflix");
+  const [amount, setAmount] = useState("649");
+  const [category, setCategory] = useState("Entertainment");
+  const [method, setMethod] = useState("UPI");
   const [frequency, setFrequency] = useState("Monthly");
+  const [startDate, setStartDate] = useState(today());
+  const [nextDueDate, setNextDueDate] = useState(() => calculateNextDueDate(today(), "Monthly"));
 
-  const add = e => {
-    e.preventDefault();
-    if (Number(amount) > 0) {
-      setData(d => ({
-        ...d,
-        recurring: [
-          ...d.recurring,
-          { id: uid(), name, amount: Number(amount), frequency, startDate: today() }
-        ]
-      }));
-      setAmount("");
-      notify("Recurring transaction added");
+  // Auto-update next due date when start date or frequency changes
+  const handleStartDateChange = newDate => {
+    setStartDate(newDate);
+    setNextDueDate(calculateNextDueDate(newDate, frequency));
+  };
+
+  const handleFrequencyChange = newFreq => {
+    setFrequency(newFreq);
+    setNextDueDate(calculateNextDueDate(startDate, newFreq));
+  };
+
+  const handleTabChange = newTab => {
+    setTab(newTab);
+    if (newTab === "expense") {
+      setName("Netflix");
+      setAmount("649");
+      setCategory("Entertainment");
+      setMethod("UPI");
+    } else {
+      setName("Salary");
+      setAmount("30000");
+      setCategory("Salary");
+      setMethod("Bank Transfer");
     }
   };
 
+  const presets = [
+    { name: "Netflix", amount: "649", cat: "Entertainment", method: "UPI", freq: "Monthly" },
+    { name: "Spotify", amount: "119", cat: "Entertainment", method: "UPI", freq: "Monthly" },
+    { name: "Amazon Prime", amount: "299", cat: "Entertainment", method: "UPI", freq: "Monthly" },
+    { name: "YouTube Premium", amount: "149", cat: "Entertainment", method: "UPI", freq: "Monthly" },
+    { name: "Mobile Recharge", amount: "299", cat: "Recharge", method: "UPI", freq: "Monthly" },
+    { name: "WiFi / Internet", amount: "799", cat: "Bills", method: "UPI", freq: "Monthly" },
+    { name: "Gym Membership", amount: "1500", cat: "Health", method: "UPI", freq: "Monthly" },
+    { name: "House Rent", amount: "12000", cat: "Rent", method: "Bank Transfer", freq: "Monthly" }
+  ];
+
+  const applyPreset = p => {
+    setTab("expense");
+    setName(p.name);
+    setAmount(p.amount);
+    setCategory(p.cat);
+    setMethod(p.method);
+    setFrequency(p.freq);
+    setNextDueDate(calculateNextDueDate(startDate, p.freq));
+  };
+
+  const expenseCategories = useMemo(() => {
+    const fromCats = (categories || []).filter(c => (typeof c === "object" ? c.type === "expense" : true)).map(c => typeof c === "object" ? c.name : c);
+    return [...new Set([...fromCats, ...DEFAULT_EXPENSE_CATS.map(c => c.name)])];
+  }, [categories]);
+
+  const incomeCategories = useMemo(() => {
+    const fromCats = (categories || []).filter(c => (typeof c === "object" ? c.type === "income" : true)).map(c => typeof c === "object" ? c.name : c);
+    return [...new Set([...fromCats, ...DEFAULT_INCOME_CATS.map(c => c.name)])];
+  }, [categories]);
+
+  const activeCategories = tab === "expense" ? expenseCategories : incomeCategories;
+
+  const handleSubmit = e => {
+    e.preventDefault();
+    const num = Number(amount);
+    if (!name.trim()) return alert("Please enter a name");
+    if (!num || num <= 0) return alert("Please enter a valid amount");
+
+    const newRecord = {
+      id: uid(),
+      type: tab, // Strictly "expense" for Subscriptions or "income" for Recurring Income
+      name: name.trim(),
+      amount: num,
+      category: category || (tab === "expense" ? "Entertainment" : "Salary"),
+      method: method || "UPI",
+      frequency: frequency || "Monthly",
+      startDate: startDate || today(),
+      nextDueDate: nextDueDate || calculateNextDueDate(startDate, frequency),
+      active: true,
+      recurring: true
+    };
+
+    setData(d => ({
+      ...d,
+      recurring: [newRecord, ...(d.recurring || []).filter(x => x.id !== newRecord.id)]
+    }));
+
+    notify(`${tab === "expense" ? "Subscription" : "Recurring income"} added as ${tab.toUpperCase()}`);
+    setAmount("");
+  };
+
+  const handlePay = r => {
+    const txType = r.type === "income" ? "income" : "expense";
+    // 1. Record transaction (strictly "expense" for subscriptions)
+    onLogPayment({
+      type: txType,
+      amount: Number(r.amount),
+      description: r.name,
+      category: r.category || (txType === "expense" ? "Entertainment" : "Salary"),
+      method: r.method || "UPI",
+      paymentMethod: r.method || "UPI",
+      date: today(),
+      time: new Date().toTimeString().slice(0, 5),
+      recurring: true,
+      notes: `Recurring ${r.frequency} ${txType === "expense" ? "subscription payment" : "income"}`
+    });
+
+    // 2. Advance next due date
+    const nextDue = advanceNextDueDate(r.nextDueDate || today(), r.frequency);
+    setData(d => ({
+      ...d,
+      recurring: d.recurring.map(x => (x.id === r.id ? { ...x, nextDueDate: nextDue, lastPaid: today() } : x))
+    }));
+
+    notify(`Payment for ${r.name} logged as ${txType.toUpperCase()}!`);
+  };
+
+  const handleDelete = id => {
+    if (confirm("Delete this recurring item?")) {
+      setData(d => ({
+        ...d,
+        recurring: d.recurring.filter(x => x.id !== id)
+      }));
+      notify("Item removed");
+    }
+  };
+
+  // Filter items for current tab
+  const allRecurring = (data.recurring || []).map(r => ({
+    ...r,
+    type: r.type === "income" ? "income" : "expense" // default fallback
+  }));
+
+  const tabItems = allRecurring.filter(r => r.type === tab);
+
+  // Overdue / Due today items
+  const dueItems = allRecurring.filter(r => r.type === "expense" && r.nextDueDate && r.nextDueDate <= today());
+
+  // Metrics
+  const totalMonthlySubscriptions = allRecurring
+    .filter(r => r.type === "expense")
+    .reduce((sum, r) => {
+      const amt = Number(r.amount) || 0;
+      const f = (r.frequency || "Monthly").toLowerCase();
+      if (f === "daily") return sum + amt * 30;
+      if (f === "weekly") return sum + amt * 4.33;
+      if (f === "yearly") return sum + amt / 12;
+      return sum + amt;
+    }, 0);
+
   return (
     <>
+      {/* Due Today Alert Banner */}
+      {dueItems.length > 0 && (
+        <div className="alert-banner warning" style={{ marginBottom: "16px" }}>
+          <div className="alert-content">
+            <Icons.BellRing size={22} />
+            <div>
+              <b>{dueItems.length} Subscription{dueItems.length === 1 ? "" : "s"} Due for Payment</b>
+              <small style={{ display: "block" }}>
+                {dueItems.map(x => `${x.name} (${money(x.amount)})`).join(", ")}
+              </small>
+            </div>
+          </div>
+          <button
+            className="primary"
+            style={{ padding: "6px 14px", fontSize: "12px", minHeight: "36px" }}
+            onClick={() => handlePay(dueItems[0])}
+          >
+            Pay {dueItems[0].name}
+          </button>
+        </div>
+      )}
+
+      {/* Subscriptions Overview Summary Cards */}
+      <div className="stats" style={{ marginBottom: "16px" }}>
+        <Card className="stat">
+          <div className="staticon expense">
+            <Icons.CalendarClock size={22} />
+          </div>
+          <div>
+            <span>Monthly Subscriptions</span>
+            <b>{money(Math.round(totalMonthlySubscriptions))} / mo</b>
+          </div>
+        </Card>
+        <Card className="stat">
+          <div className="staticon income">
+            <Icons.Layers size={22} />
+          </div>
+          <div>
+            <span>Active Subscriptions</span>
+            <b>{allRecurring.filter(r => r.type === "expense").length} Active</b>
+          </div>
+        </Card>
+      </div>
+
+      {/* Mode Switcher Tabs */}
+      <div className="sub-tabs">
+        <button
+          className={`sub-tab-btn ${tab === "expense" ? "active expense" : ""}`}
+          onClick={() => handleTabChange("expense")}
+        >
+          <Icons.CreditCard size={18} /> Subscriptions (Expenses)
+        </button>
+        <button
+          className={`sub-tab-btn ${tab === "income" ? "active income" : ""}`}
+          onClick={() => handleTabChange("income")}
+        >
+          <Icons.TrendingUp size={18} /> Recurring Income
+        </button>
+      </div>
+
+      {/* Add Subscription / Recurring Form */}
       <Card>
-        <form className="inlineform" onSubmit={add}>
-          <input value={name} onChange={e => setName(e.target.value)} placeholder="Name" required />
-          <input type="number" min="1" value={amount} onChange={e => setAmount(e.target.value)} placeholder="Amount" required />
-          <select value={frequency} onChange={e => setFrequency(e.target.value)}>
-            <option>Daily</option>
-            <option>Weekly</option>
-            <option>Monthly</option>
-            <option>Yearly</option>
-          </select>
-          <button className="primary" type="submit">
-            Add
+        <div className="cardhead">
+          <div>
+            <h3>{tab === "expense" ? "Add Subscription / Bill" : "Add Recurring Income"}</h3>
+            <small>
+              {tab === "expense"
+                ? "Subscriptions (e.g. Netflix, Spotify, Rent, WiFi) are strictly recorded as Expenses."
+                : "Recurring income (e.g. Salary, Freelance retainers) are recorded as Income."}
+            </small>
+          </div>
+          <span className={`badge-tag ${tab}`}>
+            ● STRICT {tab.toUpperCase()}
+          </span>
+        </div>
+
+        {tab === "expense" && (
+          <div style={{ marginTop: "12px" }}>
+            <small style={{ color: "#667066", display: "block", marginBottom: "6px" }}>Popular Subscriptions Quick Pick:</small>
+            <div className="sub-presets">
+              {presets.map(p => (
+                <button key={p.name} type="button" className="sub-preset-chip" onClick={() => applyPreset(p)}>
+                  + {p.name} ({money(p.amount)})
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} style={{ marginTop: "16px", display: "flex", flexDirection: "column", gap: "14px" }}>
+          <div className="grid2">
+            <Field label={tab === "expense" ? "Subscription Name" : "Income Source Name"}>
+              <input
+                value={name}
+                onChange={e => setName(e.target.value)}
+                placeholder={tab === "expense" ? "e.g. Netflix, Spotify, Rent, Mobile Recharge" : "e.g. Monthly Salary, Freelance Retainer"}
+                required
+              />
+            </Field>
+
+            <Field label="Amount">
+              <input
+                type="number"
+                min="1"
+                step="any"
+                value={amount}
+                onChange={e => setAmount(e.target.value)}
+                placeholder="e.g. 649"
+                required
+              />
+            </Field>
+          </div>
+
+          <div className="grid2">
+            <Field label="Category">
+              <select value={category} onChange={e => setCategory(e.target.value)}>
+                {activeCategories.map(c => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </Field>
+
+            <Field label="Payment Method">
+              <select value={method} onChange={e => setMethod(e.target.value)}>
+                {methods.map(m => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          </div>
+
+          <div className="grid3" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: "12px" }}>
+            <Field label="Frequency">
+              <select value={frequency} onChange={e => handleFrequencyChange(e.target.value)}>
+                <option value="Daily">Daily</option>
+                <option value="Weekly">Weekly</option>
+                <option value="Monthly">Monthly</option>
+                <option value="Yearly">Yearly</option>
+              </select>
+            </Field>
+
+            <Field label="Start Date">
+              <input type="date" value={startDate} onChange={e => handleStartDateChange(e.target.value)} required />
+            </Field>
+
+            <Field label="Next Due Date">
+              <input type="date" value={nextDueDate} onChange={e => setNextDueDate(e.target.value)} required />
+            </Field>
+          </div>
+
+          <button
+            className="primary"
+            type="submit"
+            style={{ minHeight: "48px", fontSize: "15px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px", marginTop: "6px" }}
+          >
+            <Icons.PlusCircle size={18} /> {tab === "expense" ? "Save Subscription (Expense)" : "Save Recurring Income"}
           </button>
         </form>
       </Card>
 
-      <div style={{ marginTop: "16px" }}>
-        {data.recurring.map(r => (
-          <Card className="listcard" key={r.id}>
-            <div>
-              <b>{r.name}</b>
-              <small>{r.frequency} • {r.startDate}</small>
+      {/* Subscriptions / Recurring List */}
+      <div style={{ marginTop: "20px" }}>
+        <h3 style={{ margin: "0 0 12px", fontSize: "17px" }}>
+          {tab === "expense" ? "Active Subscriptions & Recurring Bills" : "Active Recurring Incomes"}
+        </h3>
+
+        {tabItems.map(r => {
+          const isDue = r.nextDueDate && r.nextDueDate <= today();
+          return (
+            <div className="sub-card" key={r.id}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "10px" }}>
+                <div>
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", marginBottom: "4px" }}>
+                    <b style={{ fontSize: "16px" }}>{r.name}</b>
+                    <span className={`badge-tag ${r.type}`}>
+                      {r.type === "expense" ? "EXPENSE" : "INCOME"}
+                    </span>
+                    <span className="badge-tag active">ACTIVE</span>
+                    {isDue && <span className="badge-tag due">⚠️ DUE TODAY</span>}
+                  </div>
+                  <div style={{ fontSize: "18px", fontWeight: 800, color: r.type === "expense" ? "#ef4444" : "#0f9f6e", margin: "4px 0" }}>
+                    {money(r.amount)} <span style={{ fontSize: "12.5px", fontWeight: 500, color: "#667066" }}>/ {r.frequency.toLowerCase()}</span>
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                  <button
+                    className="primary"
+                    style={{ fontSize: "12.5px", padding: "8px 14px", minHeight: "38px", display: "inline-flex", alignItems: "center", gap: "6px" }}
+                    title={r.type === "expense" ? "Record payment as Expense" : "Record payment as Income"}
+                    onClick={() => handlePay(r)}
+                  >
+                    <Icons.CheckCircle2 size={15} /> {r.type === "expense" ? "Pay Expense" : "Receive Income"}
+                  </button>
+                  <button
+                    className="secondary"
+                    style={{ padding: "8px", minHeight: "38px", color: "#ef4444" }}
+                    title="Delete Subscription"
+                    onClick={() => handleDelete(r.id)}
+                  >
+                    <Icons.Trash2 size={16} />
+                  </button>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", gap: "16px", flexWrap: "wrap", marginTop: "10px", fontSize: "12.5px", color: "#667066", borderTop: "1px solid #edf2ed", paddingTop: "10px" }}>
+                <span>📁 <b>{r.category}</b></span>
+                <span>💳 <b>{r.method}</b></span>
+                <span>📅 Next Due: <b>{formatShortDate(r.nextDueDate)}</b></span>
+                <span>🏁 Started: <b>{formatShortDate(r.startDate)}</b></span>
+              </div>
             </div>
-            <strong>{money(r.amount)}</strong>
-            <button
-              className="primary"
-              style={{ fontSize: "12px", padding: "6px 12px", minHeight: "36px" }}
-              title="Record this payment in transactions today"
-              onClick={() => {
-                onLogPayment({
-                  amount: r.amount,
-                  category: "Bills",
-                  date: today(),
-                  time: new Date().toTimeString().slice(0, 5),
-                  method: "UPI",
-                  description: `${r.name} (${r.frequency})`,
-                  notes: "Recurring bill"
-                });
-              }}
-            >
-              ✓ Pay
-            </button>
-            <button
-              title="Delete"
-              onClick={() => setData(d => ({ ...d, recurring: d.recurring.filter(x => x.id !== r.id) }))}
-            >
-              <Icons.Trash2 size={16} />
-            </button>
-          </Card>
-        ))}
-        {!data.recurring.length && <Empty text="No recurring transactions yet." />}
+          );
+        })}
+
+        {!tabItems.length && (
+          <Empty
+            text={
+              tab === "expense"
+                ? "No subscriptions or recurring bills added yet. Add Netflix, Rent, Mobile Recharge, etc. above!"
+                : "No recurring income sources added yet. Add Salary, Freelance, Allowance, etc. above!"
+            }
+          />
+        )}
       </div>
     </>
   );
