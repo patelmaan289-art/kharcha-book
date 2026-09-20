@@ -244,6 +244,7 @@ const storageService = {
         categories: cats,
         budgets: Array.isArray(parsed.budgets) ? parsed.budgets : [],
         goals: Array.isArray(parsed.goals) ? parsed.goals : [],
+        savings: Number(parsed.savings) || 0,
         debts: Array.isArray(parsed.debts) ? parsed.debts : [],
         recurring: sanitizedRecurring,
         settings: {
@@ -584,6 +585,7 @@ function App() {
     categories: [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS],
     budgets: [],
     goals: [],
+    savings: 0,
     debts: [],
     recurring: [],
     settings: { dark: false, currency: "INR", appLock: false, lastBackup: null }
@@ -669,11 +671,12 @@ function App() {
     notify(`Welcome to Kharcha Book, ${finalName}!`);
   };
 
-  // Calculations
+  // Calculations: Total Balance = Total Income - Total Expenses (STRICTLY PRESERVED)
   const tx = data.transactions || [];
   const income = tx.filter(x => x.type === "income").reduce((s, x) => s + Number(x.amount), 0);
   const expense = tx.filter(x => x.type === "expense").reduce((s, x) => s + Number(x.amount), 0);
   const balance = income - expense;
+  const totalSavings = (Number(data.savings) || 0) + (data.goals || []).reduce((s, g) => s + (Number(g.saved) || 0), 0);
 
   const monthTx = tx.filter(x => x.date && x.date.startsWith(month));
 
@@ -737,6 +740,7 @@ function App() {
         categories: [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS],
         budgets: [],
         goals: [],
+        savings: 0,
         debts: [],
         recurring: [],
         settings: { dark: false, currency: "INR", appLock: false, lastBackup: null }
@@ -911,6 +915,7 @@ function App() {
               balance={balance}
               income={income}
               expense={expense}
+              savings={totalSavings}
               tx={tx}
               monthTx={monthTx}
               month={month}
@@ -1273,7 +1278,7 @@ function EditProfileModal({ currentName, onSave, onClose }) {
 // ----------------------------------------------------
 // DASHBOARD VIEW
 // ----------------------------------------------------
-function Dashboard({ balance, income, expense, tx, monthTx, month, setMonth, totalLent, totalBorrowed, money, setPage, onViewReceipt }) {
+function Dashboard({ balance, income, expense, savings = 0, tx, monthTx, month, setMonth, totalLent, totalBorrowed, money, setPage, onViewReceipt }) {
   const cat = Object.entries(
     monthTx
       .filter(x => x.type === "expense")
@@ -1305,7 +1310,7 @@ function Dashboard({ balance, income, expense, tx, monthTx, month, setMonth, tot
       <div className="stats">
         <Stat title="Total Income" value={money(income)} icon={Icons.ArrowDownLeft} kind="income" />
         <Stat title="Total Expense" value={money(expense)} icon={Icons.ArrowUpRight} kind="expense" />
-        <Stat title="Savings" value={money(income - expense)} icon={Icons.PiggyBank} kind="save" />
+        <Stat title="Savings" value={money(savings)} icon={Icons.PiggyBank} kind="save" />
       </div>
 
       {(totalLent > 0 || totalBorrowed > 0) && (
@@ -2133,78 +2138,278 @@ function Budgets({ data, setData, notify, money, month, setMonth }) {
 }
 
 // ----------------------------------------------------
-// SAVINGS GOALS
+// SAVINGS & GOALS TRACKER (TRACKED SEPARATELY FROM BALANCE)
 // ----------------------------------------------------
 function Goals({ data, setData, notify, money }) {
-  const [name, setName] = useState("New Laptop");
-  const [target, setTarget] = useState("");
+  const [savingsInput, setSavingsInput] = useState("");
+  const [goalName, setGoalName] = useState("");
+  const [goalTarget, setGoalTarget] = useState("");
+  const [showAddGoalModal, setShowAddGoalModal] = useState(false);
 
-  const add = e => {
-    e.preventDefault();
-    if (Number(target) > 0) {
+  // Total savings value
+  const directSavings = Number(data.savings) || 0;
+  const goalsSaved = (data.goals || []).reduce((s, g) => s + (Number(g.saved) || 0), 0);
+  const totalSavings = directSavings + goalsSaved;
+
+  // Add to separate savings (Does NOT affect Total Balance, Income, or Expense)
+  const handleAddSavings = e => {
+    e?.preventDefault();
+    const val = Number(savingsInput);
+    if (!val || val <= 0) return alert("Please enter a valid amount to save");
+
+    setData(d => ({
+      ...d,
+      savings: (Number(d.savings) || 0) + val
+    }));
+
+    setSavingsInput("");
+    notify(`Added ${money(val)} to Savings!`);
+  };
+
+  const handleWithdrawSavings = () => {
+    const val = Number(prompt(`Current Direct Savings: ${money(directSavings)}\nEnter amount to withdraw / adjust from savings:`));
+    if (val > 0) {
+      if (val > directSavings) {
+        alert("Cannot withdraw more than available direct savings amount.");
+        return;
+      }
       setData(d => ({
         ...d,
-        goals: [...d.goals, { id: uid(), name, target: Number(target), saved: 0 }]
+        savings: Math.max(0, directSavings - val)
       }));
-      setTarget("");
-      notify("Savings goal created");
+      notify(`Withdrew ${money(val)} from Savings`);
+    }
+  };
+
+  const addGoal = e => {
+    e.preventDefault();
+    const targetNum = Number(goalTarget);
+    if (!goalName.trim()) return alert("Please enter goal name");
+    if (!targetNum || targetNum <= 0) return alert("Please enter valid target amount");
+
+    setData(d => ({
+      ...d,
+      goals: [...(d.goals || []), { id: uid(), name: goalName.trim(), target: targetNum, saved: 0 }]
+    }));
+    setGoalName("");
+    setGoalTarget("");
+    setShowAddGoalModal(false);
+    notify("Savings goal created");
+  };
+
+  const addMoneyToGoal = g => {
+    const v = Number(prompt(`Add money towards ${g.name} goal:`));
+    if (v > 0) {
+      setData(d => ({
+        ...d,
+        goals: (d.goals || []).map(x => (x.id === g.id ? { ...x, saved: (Number(x.saved) || 0) + v } : x))
+      }));
+      notify(`Added ${money(v)} to ${g.name}`);
+    }
+  };
+
+  const deleteGoal = id => {
+    if (confirm("Delete this savings goal?")) {
+      setData(d => ({
+        ...d,
+        goals: (d.goals || []).filter(x => x.id !== id)
+      }));
+      notify("Goal removed");
     }
   };
 
   return (
     <>
-      <Card>
-        <form className="inlineform" onSubmit={add}>
-          <input value={name} onChange={e => setName(e.target.value)} placeholder="Goal name" required />
-          <input type="number" min="1" value={target} onChange={e => setTarget(e.target.value)} placeholder="Target amount" required />
-          <button className="primary" type="submit">
-            Create Goal
+      {/* Dedicated Savings Section */}
+      <Card style={{ background: "linear-gradient(135deg, #0f9f6e, #087f5b)", color: "#fff", padding: "24px", borderRadius: "20px", boxShadow: "0 8px 24px rgba(15, 159, 110, 0.25)" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+          <div>
+            <span style={{ fontSize: "13px", letterSpacing: "1px", textTransform: "uppercase", opacity: 0.9, fontWeight: 700 }}>
+              TOTAL SAVINGS
+            </span>
+            <h1 style={{ fontSize: "36px", fontWeight: 900, margin: "6px 0 2px", color: "#fff" }}>
+              {money(totalSavings)}
+            </h1>
+            <p style={{ margin: 0, fontSize: "13px", opacity: 0.85 }}>
+              Tracked separately • Does not alter Total Balance
+            </p>
+          </div>
+          <div style={{ width: "52px", height: "52px", borderRadius: "16px", background: "rgba(255,255,255,0.2)", display: "grid", placeItems: "center" }}>
+            <Icons.PiggyBank size={30} color="#fff" />
+          </div>
+        </div>
+
+        {/* Quick Add Savings Form */}
+        <form onSubmit={handleAddSavings} style={{ marginTop: "20px", display: "flex", gap: "10px", flexWrap: "wrap" }}>
+          <input
+            type="number"
+            min="1"
+            step="any"
+            placeholder="Enter amount (e.g. 5000)"
+            value={savingsInput}
+            onChange={e => setSavingsInput(e.target.value)}
+            style={{
+              flex: 1,
+              minWidth: "180px",
+              height: "48px",
+              background: "#ffffff",
+              color: "#10231b",
+              borderRadius: "12px",
+              fontSize: "15px",
+              border: "none",
+              padding: "0 14px",
+              fontWeight: 600
+            }}
+            required
+          />
+          <button
+            type="submit"
+            style={{
+              background: "#ffffff",
+              color: "#087f5b",
+              fontWeight: 800,
+              padding: "0 20px",
+              height: "48px",
+              borderRadius: "12px",
+              fontSize: "14.5px",
+              display: "flex",
+              alignItems: "center",
+              gap: "6px",
+              boxShadow: "0 4px 12px rgba(0,0,0,0.15)"
+            }}
+          >
+            <Icons.Plus size={18} /> Add Savings
           </button>
         </form>
+
+        {/* Quick Amount Chips & Withdraw */}
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "14px", flexWrap: "wrap", gap: "8px" }}>
+          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+            {[500, 1000, 2000, 3000, 5000].map(amt => (
+              <button
+                key={amt}
+                type="button"
+                onClick={() => {
+                  setData(d => ({ ...d, savings: (Number(d.savings) || 0) + amt }));
+                  notify(`Added ${money(amt)} to Savings!`);
+                }}
+                style={{
+                  background: "rgba(255,255,255,0.2)",
+                  color: "#fff",
+                  padding: "4px 10px",
+                  borderRadius: "8px",
+                  fontSize: "12px",
+                  fontWeight: 700
+                }}
+              >
+                +{money(amt)}
+              </button>
+            ))}
+          </div>
+
+          {directSavings > 0 && (
+            <button
+              type="button"
+              onClick={handleWithdrawSavings}
+              style={{
+                background: "transparent",
+                color: "rgba(255,255,255,0.9)",
+                textDecoration: "underline",
+                fontSize: "12.5px",
+                fontWeight: 600,
+                padding: "4px 8px"
+              }}
+            >
+              Withdraw / Adjust
+            </button>
+          )}
+        </div>
       </Card>
 
-      <div className="cardsgrid">
-        {data.goals.map(g => {
-          const p = Math.min(100, Math.round((g.saved / (g.target || 1)) * 100));
-          return (
-            <Card key={g.id}>
-              <div className="cardhead">
-                <h3>🏆 {g.name}</h3>
-                <button
-                  title="Delete Goal"
-                  onClick={() => setData(d => ({ ...d, goals: d.goals.filter(x => x.id !== g.id) }))}
-                >
-                  <Icons.Trash2 size={16} />
+      {/* Target Savings Goals */}
+      <div style={{ marginTop: "22px" }}>
+        <div className="cardhead" style={{ marginBottom: "14px" }}>
+          <div>
+            <h3 style={{ fontSize: "18px", margin: 0 }}>Target Savings Goals</h3>
+            <small style={{ color: "#7b857b" }}>Track savings targets for specific milestones.</small>
+          </div>
+          <button
+            className="primary"
+            style={{ fontSize: "13px", padding: "8px 14px", minHeight: "38px", display: "inline-flex", alignItems: "center", gap: "6px" }}
+            onClick={() => setShowAddGoalModal(true)}
+          >
+            <Icons.Plus size={16} /> New Goal
+          </button>
+        </div>
+
+        {showAddGoalModal && (
+          <Modal onClose={() => setShowAddGoalModal(false)} title="Create New Savings Goal">
+            <form onSubmit={addGoal} className="form">
+              <Field label="Goal Name">
+                <input
+                  placeholder="e.g. New Laptop, Emergency Fund, Vacation"
+                  value={goalName}
+                  onChange={e => setGoalName(e.target.value)}
+                  required
+                  autoFocus
+                />
+              </Field>
+              <Field label="Target Amount">
+                <input
+                  type="number"
+                  min="1"
+                  step="any"
+                  placeholder="e.g. 60000"
+                  value={goalTarget}
+                  onChange={e => setGoalTarget(e.target.value)}
+                  required
+                />
+              </Field>
+              <div style={{ display: "flex", gap: "10px", marginTop: "16px", justifyContent: "flex-end" }}>
+                <button type="button" className="secondary" onClick={() => setShowAddGoalModal(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="primary">
+                  Create Goal
                 </button>
               </div>
-              <h2>
-                {money(g.saved)} <small style={{ color: "#7b857b", fontSize: "14px" }}>/ {money(g.target)}</small>
-              </h2>
-              <div className="bar">
-                <i style={{ width: p + "%" }} />
-              </div>
-              <div className="goalactions">
-                <button
-                  onClick={() => {
-                    const v = Number(prompt("Amount to add:"));
-                    if (v > 0) {
-                      setData(d => ({
-                        ...d,
-                        goals: d.goals.map(x => (x.id === g.id ? { ...x, saved: x.saved + v } : x))
-                      }));
-                      notify("Savings updated");
-                    }
-                  }}
-                >
-                  + Add money
-                </button>
-                <span style={{ fontWeight: 800 }}>{p}%</span>
-              </div>
-            </Card>
-          );
-        })}
+            </form>
+          </Modal>
+        )}
+
+        <div className="cardsgrid">
+          {(data.goals || []).map(g => {
+            const savedAmt = Number(g.saved) || 0;
+            const targetAmt = Number(g.target) || 1;
+            const p = Math.min(100, Math.round((savedAmt / targetAmt) * 100));
+            return (
+              <Card key={g.id}>
+                <div className="cardhead">
+                  <h3 style={{ fontSize: "16px" }}>🏆 {g.name}</h3>
+                  <button title="Delete Goal" onClick={() => deleteGoal(g.id)}>
+                    <Icons.Trash2 size={16} />
+                  </button>
+                </div>
+                <h2 style={{ fontSize: "20px", margin: "8px 0" }}>
+                  {money(savedAmt)} <small style={{ color: "#7b857b", fontSize: "13px" }}>/ {money(targetAmt)}</small>
+                </h2>
+                <div className="bar">
+                  <i style={{ width: `${p}%` }} />
+                </div>
+                <div className="goalactions" style={{ marginTop: "12px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <button onClick={() => addMoneyToGoal(g)}>
+                    + Add to goal
+                  </button>
+                  <span style={{ fontWeight: 800, fontSize: "13px" }}>{p}%</span>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+        {!(data.goals || []).length && !showAddGoalModal && (
+          <Empty text="No specific target goals yet. Click 'New Goal' above if you want to save for a target." />
+        )}
       </div>
-      {!data.goals.length && <Empty text="No savings goals yet. Create a target to track progress." />}
     </>
   );
 }
