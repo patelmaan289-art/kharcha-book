@@ -3805,4 +3805,401 @@ html.dark .smart-amount-error-pill {
   }
 }
 
+/* ==================================================== */
+/* MODERN CIRCULAR CALCULATOR (MATCHING SCREENSHOT)      */
+/* ==================================================== */
+
+.calc-view-container {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 10px 0 24px;
+  width: 100%;
+}
+
+.calc-app-card {
+  width: 100%;
+  max-width: 420px;
+  background: #000000;
+  color: #ffffff;
+  border-radius: 32px;
+  padding: 24px 20px 28px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Calculator Header & Display Screen */
+.calc-screen-wrapper {
+  background: #0d0e12;
+  border-radius: 24px;
+  padding: 20px 18px 16px;
+  margin-bottom: 20px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 125px;
+  justify-content: flex-end;
+}
+
+.calc-screen-topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 4px;
+}
+
+.calc-screen-topbar .calc-mode-pill {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  font-weight: 700;
+  color: #2d7768;
+  background: rgba(45, 119, 104, 0.18);
+  padding: 3px 8px;
+  border-radius: 12px;
+}
+
+.calc-screen-topbar .calc-history-btn {
+  background: transparent;
+  border: none;
+  color: #8e95a5;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  transition: all 0.15s ease;
+}
+
+.calc-screen-topbar .calc-history-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+}
+
+.calc-expression-row {
+  font-size: 20px;
+  color: #9aa0a6;
+  text-align: right;
+  min-height: 26px;
+  overflow-x: auto;
+  white-space: nowrap;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+  letter-spacing: 0.5px;
+  scrollbar-width: none;
+}
+.calc-expression-row::-webkit-scrollbar {
+  display: none;
+}
+
+.calc-result-row {
+  font-size: 38px;
+  font-weight: 500;
+  color: #ffffff;
+  text-align: right;
+  min-height: 48px;
+  line-height: 1.15;
+  overflow-x: auto;
+  white-space: nowrap;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  letter-spacing: -0.5px;
+  scrollbar-width: none;
+}
+.calc-result-row::-webkit-scrollbar {
+  display: none;
+}
+
+.calc-result-row.has-error {
+  color: #f28b82;
+  font-size: 22px;
+}
+
+/* Quick Action Toolbar (Copy, Use as Expense, Use as Income) */
+.calc-quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 16px;
+  justify-content: flex-end;
+}
+
+.calc-action-chip {
+  background: #191b20;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #d1d5db;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 7px 12px;
+  border-radius: 18px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: all 0.15s ease;
+}
+
+.calc-action-chip:hover {
+  background: #252830;
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.calc-action-chip.expense:hover {
+  background: rgba(239, 68, 68, 0.2);
+  border-color: #ef4444;
+  color: #fca5a5;
+}
+
+.calc-action-chip.income:hover {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: #10b981;
+  color: #86efac;
+}
+
+/* 4x5 Circular Keypad Grid */
+.modern-circular-keypad {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.calc-circle-btn {
+  aspect-ratio: 1 / 1;
+  width: 100%;
+  border-radius: 50%;
+  border: none;
+  outline: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 27px;
+  font-weight: 400;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Google Sans", sans-serif;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 0.08s ease, background 0.12s ease, filter 0.12s ease;
+  line-height: 1;
+  padding: 0;
+}
+
+.calc-circle-btn:active {
+  transform: scale(0.91);
+}
+
+/* Keypad Button Variants */
+.calc-circle-btn.btn-dark {
+  background: #1b1c20;
+  color: #ffffff;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.3);
+}
+.calc-circle-btn.btn-dark:hover {
+  background: #27282e;
+}
+.calc-circle-btn.btn-dark:active {
+  background: #34363e;
+}
+
+.calc-circle-btn.btn-coral {
+  background: #1b1c20;
+  color: #ea7070;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.3);
+}
+.calc-circle-btn.btn-coral:hover {
+  background: #27282e;
+  color: #ff8585;
+}
+.calc-circle-btn.btn-coral:active {
+  background: #34363e;
+}
+
+.calc-circle-btn.btn-equals {
+  background: #2d7768;
+  color: #ffffff;
+  font-size: 32px;
+  font-weight: 500;
+  box-shadow: 0 4px 14px rgba(45, 119, 104, 0.45);
+}
+.calc-circle-btn.btn-equals:hover {
+  background: #368a79;
+}
+.calc-circle-btn.btn-equals:active {
+  background: #216153;
+  transform: scale(0.91);
+}
+
+/* History Tape Drawer */
+.calc-history-panel {
+  margin-top: 18px;
+  background: #0d0e12;
+  border-radius: 20px;
+  padding: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.calc-history-panel-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  margin-bottom: 10px;
+}
+
+.calc-history-panel-head h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: #9aa0a6;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.calc-history-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+  margin-bottom: 4px;
+}
+
+.calc-history-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.calc-history-item-left {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.calc-history-item-expr {
+  font-size: 12.5px;
+  color: #9aa0a6;
+}
+
+.calc-history-item-res {
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.calc-history-item-time {
+  font-size: 11px;
+  color: #606670;
+}
+
+/* Header Calculator Quick Button */
+.header-calc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #111c14;
+  color: #2ebd85;
+  border: 1px solid rgba(46, 189, 133, 0.25);
+  padding: 6px 12px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.header-calc-btn:hover {
+  background: #18281d;
+  border-color: #2ebd85;
+  transform: translateY(-1px);
+}
+
+/* Modal Calculator Wrapper */
+.calc-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.75);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1100;
+  padding: 16px;
+}
+
+.calc-modal-body {
+  width: 100%;
+  max-width: 400px;
+  animation: modalScaleUp 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes modalScaleUp {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* SmartAmountInput Keypad Drawer Extension */
+.smart-amount-keypad-toggle-btn {
+  background: transparent;
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  color: #10b981;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 4px 8px;
+  border-radius: 10px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: all 0.15s ease;
+}
+
+.smart-amount-keypad-toggle-btn:hover {
+  background: rgba(16, 185, 129, 0.15);
+}
+
+.smart-amount-keypad-drawer {
+  margin-top: 14px;
+  background: #000000;
+  border-radius: 24px;
+  padding: 16px 14px 18px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+}
+
+@media (max-width: 480px) {
+  .calc-app-card {
+    border-radius: 24px;
+    padding: 18px 14px 22px;
+  }
+  .modern-circular-keypad {
+    gap: 10px;
+  }
+  .calc-circle-btn {
+    font-size: 24px;
+  }
+  .calc-circle-btn.btn-equals {
+    font-size: 28px;
+  }
+  .calc-result-row {
+    font-size: 32px;
+  }
+}
+
 
