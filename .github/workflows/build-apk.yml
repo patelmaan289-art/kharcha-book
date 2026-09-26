@@ -6,6 +6,9 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     name: Build Debug APK
@@ -45,9 +48,25 @@ jobs:
         working-directory: ./android
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 
+      - name: Prepare APK File
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk Kharcha-Book.apk
+
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Kharcha-Book-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: Kharcha-Book.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: github.ref == 'refs/heads/main'
+        with:
+          tag_name: v1.0.0
+          name: "Kharcha Book — Latest Android APK"
+          body: |
+            ### 📱 Kharcha Book Android App
+            Direct download link for the compiled Android APK of Kharcha Book with all latest features.
+          files: Kharcha-Book.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
