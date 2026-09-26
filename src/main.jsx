@@ -21,6 +21,7 @@ import { Share } from "@capacitor/share";
 import { Filesystem, Directory, Encoding } from "@capacitor/filesystem";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
+import { evaluateSafeExpression, parseAndEvaluateAmount, hasMathOperators } from "./services/calcService";
 import "./styles.css";
 
 const APP_NAME = "Kharcha Book";
@@ -465,15 +466,24 @@ function compressImage(file, maxWidth = 900, maxHeight = 900, quality = 0.7) {
   });
 }
 
-// Cached logo base64 loader
+// Cached logo base64 loader with timeout safety
 let cachedLogoDataUrl = null;
 function getAppLogoBase64() {
   if (cachedLogoDataUrl) return Promise.resolve(cachedLogoDataUrl);
   return new Promise(resolve => {
+    let completed = false;
+    const finish = val => {
+      if (!completed) {
+        completed = true;
+        resolve(val);
+      }
+    };
+    const timer = setTimeout(() => finish(null), 800);
     const img = new Image();
     img.crossOrigin = "Anonymous";
     img.src = "/logo.png";
     img.onload = () => {
+      clearTimeout(timer);
       try {
         const canvas = document.createElement("canvas");
         canvas.width = img.naturalWidth || 200;
@@ -481,12 +491,15 @@ function getAppLogoBase64() {
         const ctx = canvas.getContext("2d");
         ctx.drawImage(img, 0, 0);
         cachedLogoDataUrl = canvas.toDataURL("image/png");
-        resolve(cachedLogoDataUrl);
+        finish(cachedLogoDataUrl);
       } catch {
-        resolve(null);
+        finish(null);
       }
     };
-    img.onerror = () => resolve(null);
+    img.onerror = () => {
+      clearTimeout(timer);
+      finish(null);
+    };
   });
 }
 
@@ -499,6 +512,7 @@ function buildMonthlyPDFDocument({
   transactions,
   budgets,
   goals,
+  savings,
   currencyCode,
   logoBase64
 }) {
@@ -509,8 +523,8 @@ function buildMonthlyPDFDocument({
   const monthTx = (transactions || []).filter(x => x.date && x.date.startsWith(monthStr));
   const income = monthTx.filter(x => x.type === "income").reduce((s, x) => s + Number(x.amount), 0);
   const expense = monthTx.filter(x => x.type === "expense").reduce((s, x) => s + Number(x.amount), 0);
-  const netSavings = income - expense;
-  const savingsRate = income > 0 ? Math.max(0, ((netSavings / income) * 100)).toFixed(2) : "0.00";
+  const netBalance = income - expense;
+  const actualSavings = Number(savings) || 0;
 
   // Category breakdown
   const catMap = {};
@@ -563,12 +577,12 @@ function buildMonthlyPDFDocument({
   // 3. Summary Section (KPI Cards / Grid Table)
   applyAutoTable(doc, {
     startY: 52,
-    head: [["TOTAL INCOME", "TOTAL EXPENSE", "NET SAVINGS", "SAVINGS RATE"]],
+    head: [["TOTAL INCOME", "TOTAL EXPENSE", "NET BALANCE", "SAVINGS"]],
     body: [[
       pdfMoney(income, currencyCode),
       pdfMoney(expense, currencyCode),
-      pdfMoney(netSavings, currencyCode),
-      `${savingsRate}%`
+      netBalance >= 0 ? pdfMoney(netBalance, currencyCode) : `-${pdfMoney(Math.abs(netBalance), currencyCode)}`,
+      pdfMoney(actualSavings, currencyCode)
     ]],
     theme: "grid",
     headStyles: { fillColor: [15, 159, 110], textColor: [255, 255, 255], fontStyle: "bold", halign: "center" },
@@ -604,9 +618,10 @@ function buildMonthlyPDFDocument({
     const insights = [
       `Your total spending this month was ${pdfMoney(expense, currencyCode)}.`,
       highestCat ? `${highestCat[0]} was your highest spending category (${pdfMoney(highestCat[1], currencyCode)}).` : "No category expenses logged.",
-      netSavings >= 0
-        ? `You saved ${pdfMoney(netSavings, currencyCode)} this month with a savings rate of ${savingsRate}%.`
-        : `Expenses exceeded income by ${pdfMoney(Math.abs(netSavings), currencyCode)} this month.`,
+      netBalance >= 0
+        ? `Net cash flow for this month is ${pdfMoney(netBalance, currencyCode)}.`
+        : `Expenses exceeded income by ${pdfMoney(Math.abs(netBalance), currencyCode)} this month.`,
+      `Total tracked savings in Kharcha Book is ${pdfMoney(actualSavings, currencyCode)}.`,
       `Total of ${monthTx.length} transaction(s) were successfully processed.`
     ];
 
@@ -791,6 +806,7 @@ function App() {
   const [toast, setToast] = useState("");
   const [editing, setEditing] = useState(null);
   const [selectedReceipt, setSelectedReceipt] = useState(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showEditProfile, setShowEditProfile] = useState(false);
   const [showAddQuickModal, setShowAddQuickModal] = useState(false);
@@ -823,7 +839,9 @@ function App() {
   useEffect(() => {
     if (Capacitor.isNativePlatform()) {
       const listener = CapApp.addListener("backButton", () => {
-        if (restoreCandidate) {
+        if (drawerOpen) {
+          setDrawerOpen(false);
+        } else if (restoreCandidate) {
           setRestoreCandidate(null);
         } else if (showResetModal) {
           setShowResetModal(false);
@@ -847,7 +865,18 @@ function App() {
         listener.then(h => h.remove()).catch(() => {});
       };
     }
-  }, [page, editing, selectedReceipt, showMoreMenu, showAddQuickModal, showEditProfile, restoreCandidate, showResetModal]);
+  }, [page, editing, selectedReceipt, drawerOpen, showMoreMenu, showAddQuickModal, showEditProfile, restoreCandidate, showResetModal]);
+
+  // Close drawer on Escape key (Web / Desktop)
+  useEffect(() => {
+    const handleKeyDown = e => {
+      if (e.key === "Escape" && drawerOpen) {
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [drawerOpen]);
 
   const notify = text => setToast(text);
   useEffect(() => {
@@ -856,6 +885,26 @@ function App() {
       return () => clearTimeout(t);
     }
   }, [toast]);
+
+  // Page title mapping
+  const getPageTitle = p => {
+    switch (p) {
+      case "dashboard": return "Dashboard";
+      case "transactions": return "Transactions";
+      case "addExpense": return "Add Expense";
+      case "addIncome": return "Add Income";
+      case "reports": return "Reports & Statements";
+      case "analytics": return "Analytics & Charts";
+      case "budgets": return "Monthly Budgets";
+      case "debts": return "Khata / Debts";
+      case "recurring": return "Subscriptions";
+      case "categories": return "Custom Categories";
+      case "goals": return "Savings & Goals";
+      case "calendar": return "Calendar View";
+      case "settings": return "Settings & Backup";
+      default: return "Dashboard";
+    }
+  };
 
   // Complete Onboarding
   const handleCompleteOnboarding = name => {
@@ -1092,37 +1141,21 @@ function App() {
       const filename = `Kharcha-Book-Backup-${today()}.json`;
       const jsonString = JSON.stringify(backupData, null, 2);
 
-      if (Capacitor.isNativePlatform()) {
-        await Filesystem.writeFile({
-          path: filename,
-          data: jsonString,
-          directory: Directory.Cache,
-          encoding: Encoding.UTF8,
-          recursive: true
-        });
-        const fileResult = await Filesystem.getUri({
-          path: filename,
-          directory: Directory.Cache
-        });
-        await Share.share({
-          title: filename,
-          text: `Kharcha Book Backup (${today()})`,
-          url: fileResult.uri,
-          dialogTitle: "Save / Share Kharcha Book Backup"
-        });
-      } else {
-        const b = new Blob([jsonString], { type: "application/json" });
-        downloadBlob(b, filename);
-      }
+      await exportAndSaveFile({
+        filename,
+        textData: jsonString,
+        mimeType: "application/json",
+        dialogTitle: "Save / Share Kharcha Book Backup"
+      });
 
       setData(d => ({
         ...d,
         settings: { ...d.settings, lastBackup: today() }
       }));
-      notify("Kharcha Book Backup exported!");
+      notify("✓ Backup exported and saved successfully!");
     } catch (err) {
       console.error("Backup export error:", err);
-      notify("Failed to export backup. Please try again.");
+      notify("Unable to export backup. Please try again.");
     }
   };
 
@@ -1148,32 +1181,17 @@ function App() {
       const csvContent = "\uFEFF" + csvBody;
       const filename = `Kharcha-Book-Transactions-${today().slice(0, 7)}.csv`;
 
-      if (Capacitor.isNativePlatform()) {
-        await Filesystem.writeFile({
-          path: filename,
-          data: csvContent,
-          directory: Directory.Cache,
-          encoding: Encoding.UTF8,
-          recursive: true
-        });
-        const fileResult = await Filesystem.getUri({
-          path: filename,
-          directory: Directory.Cache
-        });
-        await Share.share({
-          title: filename,
-          text: `Kharcha Book Transactions (${today().slice(0, 7)})`,
-          url: fileResult.uri,
-          dialogTitle: "Save / Share Transactions CSV"
-        });
-      } else {
-        const b = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-        downloadBlob(b, filename);
-      }
-      notify("CSV exported successfully!");
+      await exportAndSaveFile({
+        filename,
+        textData: csvContent,
+        mimeType: "text/csv;charset=utf-8;",
+        dialogTitle: "Save / Share Transactions CSV"
+      });
+
+      notify("✓ CSV exported and saved successfully!");
     } catch (err) {
       console.error("CSV export error:", err);
-      notify("Failed to export CSV. Please try again.");
+      notify("Unable to export CSV. Please try again.");
     }
   };
 
@@ -1187,20 +1205,33 @@ function App() {
     })
     .sort((a, b) => b.date.localeCompare(a.date) || (b.time || "").localeCompare(a.time || ""));
 
-  const navItems = [
-    ["dashboard", "Dashboard", Icons.LayoutDashboard],
-    ["transactions", "Transactions", Icons.Receipt],
-    ["addExpense", "Add Expense", Icons.PlusCircle],
-    ["addIncome", "Add Income", Icons.CircleDollarSign],
-    ["reports", "📄 Reports", Icons.FileText],
-    ["analytics", "Analytics", Icons.BarChart3],
-    ["budgets", "Budgets", Icons.Target],
-    ["debts", "Khata / Debts", Icons.Handshake],
-    ["recurring", "Subscriptions", Icons.RefreshCw],
-    ["categories", "Categories", Icons.Tags],
-    ["goals", "Savings Goals", Icons.Trophy],
-    ["calendar", "Calendar", Icons.CalendarDays],
-    ["settings", "Settings", Icons.Settings]
+  const navGroups = [
+    {
+      title: "Overview",
+      items: [
+        ["dashboard", "Dashboard", Icons.LayoutDashboard],
+        ["transactions", "Transactions", Icons.Receipt],
+        ["analytics", "Analytics", Icons.BarChart3],
+        ["reports", "Reports & PDF", Icons.FileText]
+      ]
+    },
+    {
+      title: "Tools & Planning",
+      items: [
+        ["budgets", "Monthly Budgets", Icons.Target],
+        ["debts", "Khata / Debts", Icons.Handshake],
+        ["recurring", "Subscriptions", Icons.RefreshCw],
+        ["categories", "Categories", Icons.Tags],
+        ["goals", "Savings & Goals", Icons.PiggyBank],
+        ["calendar", "Calendar View", Icons.CalendarDays]
+      ]
+    },
+    {
+      title: "Preferences",
+      items: [
+        ["settings", "Settings & Backup", Icons.Settings]
+      ]
+    }
   ];
 
   // If user hasn't completed first-launch onboarding, show onboarding screen
@@ -1210,40 +1241,86 @@ function App() {
 
   return (
     <div className="app">
-      {/* Sidebar Navigation */}
-      <aside className="sidebar">
+      {/* Mobile Slide-out Drawer Backdrop Overlay */}
+      <div
+        className={`sidebar-backdrop ${drawerOpen ? "open" : ""}`}
+        onClick={() => setDrawerOpen(false)}
+        aria-hidden="true"
+      />
+
+      {/* Sidebar Navigation (Fixed on Desktop, Slide-out Drawer on Mobile) */}
+      <aside className={`sidebar ${drawerOpen ? "open" : ""}`}>
         <div className="brand">
           <div className="logo">
             <img src="/logo.png" alt={APP_NAME} className="app-logo-img" />
           </div>
-          <div>
-            <div style={{ display: "flex", alignItems: "center" }}>
+          <div className="brand-info">
+            <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
               <b>{APP_NAME}</b>
+              <span className="brand-badge">PRO</span>
             </div>
             <small>Track your money.</small>
           </div>
+          <button
+            className="sidebar-close-btn"
+            onClick={() => setDrawerOpen(false)}
+            aria-label="Close navigation menu"
+            title="Close"
+          >
+            <Icons.X size={19} />
+          </button>
         </div>
 
-        <div className="admin-card" onClick={() => setShowEditProfile(true)} style={{ cursor: "pointer" }}>
+        <div
+          className="admin-card"
+          onClick={() => {
+            setDrawerOpen(false);
+            setShowEditProfile(true);
+          }}
+          style={{ cursor: "pointer" }}
+          title="Click to edit profile"
+        >
           <div className="avatar">{userInitials}</div>
-          <div>
+          <div style={{ flex: 1, minWidth: 0 }}>
             <b>{userName}</b>
             <small>Administrator</small>
           </div>
+          <Icons.ChevronRight size={16} className="admin-card-arrow" />
         </div>
 
-        <div className="nav-section-title">Navigation</div>
-        <nav>
-          {navItems.map(([id, label, I]) => (
-            <button className={page === id ? "active" : ""} onClick={() => setPage(id)} key={id}>
-              <I size={18} />
-              <span>{label}</span>
-            </button>
+        <div className="sidebar-nav-container">
+          {navGroups.map(group => (
+            <React.Fragment key={group.title}>
+              <div className="nav-section-title">{group.title}</div>
+              <nav>
+                {group.items.map(([id, label, I]) => (
+                  <button
+                    className={page === id ? "active" : ""}
+                    onClick={() => {
+                      setPage(id);
+                      setDrawerOpen(false);
+                    }}
+                    key={id}
+                  >
+                    <I size={18} />
+                    <span>{label}</span>
+                    {page === id && <span className="nav-active-pill" />}
+                  </button>
+                ))}
+              </nav>
+            </React.Fragment>
           ))}
-        </nav>
+        </div>
 
         <div className="sidefoot">
-          <div>
+          <button
+            className="sidefoot-theme-toggle"
+            onClick={() => setData(d => ({ ...d, settings: { ...d.settings, dark: !d.settings.dark } }))}
+          >
+            {data.settings.dark ? <Icons.Sun size={16} /> : <Icons.Moon size={16} />}
+            <span>{data.settings.dark ? "Switch to Light" : "Switch to Dark"}</span>
+          </button>
+          <div className="sidefoot-meta">
             <span className="dot" /> Offline • Local data
           </div>
         </div>
@@ -1252,10 +1329,15 @@ function App() {
       {/* Main Container */}
       <main>
         <header>
-          <button className="mobile-menu" onClick={() => setPage("dashboard")}>
-            <Icons.Menu size={20} />
+          <button
+            className="header-menu-btn"
+            onClick={() => setDrawerOpen(true)}
+            aria-label="Open Navigation Menu"
+            title="Menu"
+          >
+            <Icons.Menu size={22} />
           </button>
-          <div>
+          <div className="header-title-box">
             <h1>{getPageTitle(page)}</h1>
             <p>Your data stays on this device.</p>
           </div>
@@ -1268,13 +1350,6 @@ function App() {
           </div>
           <div className="header-actions">
             <span className="offline">● Offline</span>
-            <button
-              className="iconbtn"
-              title="Toggle Theme"
-              onClick={() => setData(d => ({ ...d, settings: { ...d.settings, dark: !d.settings.dark } }))}
-            >
-              {data.settings.dark ? <Icons.Sun size={19} /> : <Icons.Moon size={19} />}
-            </button>
           </div>
         </header>
 
@@ -1414,14 +1489,14 @@ function App() {
           <Icons.Plus size={24} />
         </button>
 
+        <button onClick={() => setPage("analytics")} className={page === "analytics" ? "active" : ""}>
+          <Icons.BarChart3 size={20} />
+          <span>Analytics</span>
+        </button>
+
         <button onClick={() => setPage("reports")} className={page === "reports" ? "active" : ""}>
           <Icons.FileText size={20} />
           <span>Reports</span>
-        </button>
-
-        <button onClick={() => setShowMoreMenu(true)} className={["budgets", "debts", "recurring", "categories", "goals", "settings"].includes(page) ? "active" : ""}>
-          <Icons.Menu size={20} />
-          <span>More</span>
         </button>
       </div>
 
@@ -1465,7 +1540,7 @@ function App() {
               ["recurring", "Subscriptions", Icons.RefreshCw],
               ["analytics", "Analytics Charts", Icons.BarChart3],
               ["categories", "Custom Categories", Icons.Tags],
-              ["goals", "Savings Goals", Icons.Trophy],
+              ["goals", "Savings & Goals", Icons.PiggyBank],
               ["calendar", "Calendar View", Icons.CalendarDays],
               ["settings", "Settings & Backup", Icons.Settings]
             ].map(([id, label, I]) => (
@@ -1529,14 +1604,33 @@ function App() {
           <div className="image-modal-content">
             <img src={selectedReceipt} alt="Receipt preview" />
             <div style={{ marginTop: "16px", display: "flex", gap: "10px", justifyContent: "center" }}>
-              <a
-                href={selectedReceipt}
-                download={`receipt-${Date.now()}.jpg`}
+              <button
+                type="button"
                 className="primary"
-                style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: "6px" }}
+                onClick={async () => {
+                  try {
+                    const filename = `receipt-${Date.now()}.jpg`;
+                    const base64Data = selectedReceipt.startsWith("data:") ? selectedReceipt.split(",")[1] : selectedReceipt;
+                    const res = await exportAndSaveFile({
+                      filename,
+                      base64Data,
+                      mimeType: "image/jpeg",
+                      dialogTitle: "Save / Share Receipt Photo"
+                    });
+                    if (res.success) {
+                      notify("✓ Receipt photo ready!");
+                    } else if (res.error && !res.canceled) {
+                      notify("Unable to save receipt photo.");
+                    }
+                  } catch (err) {
+                    console.error("Receipt save error:", err);
+                    notify("Unable to save receipt photo.");
+                  }
+                }}
+                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
               >
-                <Icons.Download size={16} /> Download Photo
-              </a>
+                <Icons.Download size={16} /> Save Photo
+              </button>
               <button className="secondary" onClick={() => setSelectedReceipt(null)}>
                 Close
               </button>
@@ -1779,9 +1873,12 @@ function Dashboard({ balance, income, expense, savings = 0, tx, monthTx, month, 
           <div className="grid2">
             <Card>
               <div className="cardhead">
-                <h3>Spending by category ({month})</h3>
-                <button className="textbtn" onClick={() => setPage("analytics")}>
-                  View analytics
+                <div style={{ minWidth: 0, flex: "1 1 auto" }}>
+                  <h3 style={{ margin: 0, fontSize: "15.5px" }}>Spending by Category</h3>
+                  <small style={{ color: "var(--text-muted, #7b857b)", fontSize: "11.5px" }}>{getMonthYearLabel(month)}</small>
+                </div>
+                <button className="textbtn" onClick={() => setPage("analytics")} title="View Analytics">
+                  View Analytics →
                 </button>
               </div>
               {cat.slice(0, 6).map(([k, v]) => (
@@ -1800,9 +1897,12 @@ function Dashboard({ balance, income, expense, savings = 0, tx, monthTx, month, 
 
             <Card>
               <div className="cardhead">
-                <h3>Recent transactions</h3>
-                <button className="textbtn" onClick={() => setPage("transactions")}>
-                  See all
+                <div style={{ minWidth: 0, flex: "1 1 auto" }}>
+                  <h3 style={{ margin: 0, fontSize: "15.5px" }}>Recent Transactions</h3>
+                  <small style={{ color: "var(--text-muted, #7b857b)", fontSize: "11.5px" }}>Latest records</small>
+                </div>
+                <button className="textbtn" onClick={() => setPage("transactions")} title="See All Transactions">
+                  See All →
                 </button>
               </div>
               {tx.slice(0, 5).map(x => (
@@ -1843,13 +1943,17 @@ function Stat({ title, value, icon: I, kind }) {
 }
 
 function TxRow({ x, money, onClick, onViewReceipt }) {
+  const isExp = x.type === "expense";
   return (
     <div className="txrow" onClick={onClick}>
-      <div className={"txicon " + x.type}>
-        {x.type === "expense" ? <Icons.ArrowUpRight size={18} /> : <Icons.ArrowDownLeft size={18} />}
+      <div className={"txicon " + x.type} title={isExp ? "Expense" : "Income"}>
+        {isExp ? <Icons.ArrowDownRight size={19} /> : <Icons.ArrowUpRight size={19} />}
       </div>
       <div className="txname">
-        <div style={{ display: "flex", alignItems: "center" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+          <span className={`tx-type-pill ${x.type}`}>
+            {isExp ? "🔻 Expense" : "🔺 Income"}
+          </span>
           <b>{x.category}</b>
           {x.receipt && (
             <span
@@ -1870,7 +1974,7 @@ function TxRow({ x, money, onClick, onViewReceipt }) {
         </small>
       </div>
       <strong className={x.type}>
-        {x.type === "expense" ? "-" : "+"}
+        {isExp ? "-" : "+"}
         {money(x.amount)}
       </strong>
     </div>
@@ -2023,6 +2127,174 @@ function Transactions({ items, query, setQuery, filter, setFilter, categories, e
 }
 
 // ----------------------------------------------------
+// SMART INTEGRATED AMOUNT INPUT & CALCULATOR (NO eval)
+// ----------------------------------------------------
+function SmartAmountInput({
+  value = "",
+  onChange,
+  currencySymbol = "₹",
+  placeholder = "0",
+  label = "Amount",
+  type = "expense", // "expense" | "income" | "neutral"
+  autoFocus = false,
+  required = true
+}) {
+  const [rawText, setRawText] = useState(value !== undefined && value !== null ? String(value) : "");
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    if (value !== undefined && value !== null && String(value) !== rawText) {
+      const currentEval = parseAndEvaluateAmount(rawText);
+      if (!currentEval.isExpression) {
+        setRawText(String(value));
+      }
+    }
+  }, [value]);
+
+  const evalState = useMemo(() => {
+    return parseAndEvaluateAmount(rawText);
+  }, [rawText]);
+
+  const handleInputChange = e => {
+    const val = e.target.value;
+    // If user types '=', evaluate expression immediately
+    if (val.endsWith("=")) {
+      const expr = val.slice(0, -1);
+      const res = parseAndEvaluateAmount(expr);
+      if (res.valid && res.result !== null) {
+        const finalStr = String(res.result);
+        setRawText(finalStr);
+        if (onChange) onChange(finalStr);
+        return;
+      }
+    }
+
+    setRawText(val);
+    if (onChange) onChange(val);
+  };
+
+  const handleOperatorClick = op => {
+    let nextVal = rawText;
+    if (op === "C") {
+      nextVal = "";
+      setRawText("");
+      if (onChange) onChange("");
+      inputRef.current?.focus();
+      return;
+    }
+    if (op === "=") {
+      if (evalState.valid && evalState.result !== null) {
+        const finalStr = String(evalState.result);
+        setRawText(finalStr);
+        if (onChange) onChange(finalStr);
+      }
+      inputRef.current?.focus();
+      return;
+    }
+
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      if (op === "-") nextVal = "-";
+      else return;
+    } else {
+      const lastChar = trimmed.slice(-1);
+      if (["+", "-", "*", "×", "/", "÷", "%"].includes(lastChar)) {
+        nextVal = trimmed.slice(0, -1) + " " + op + " ";
+      } else {
+        nextVal = trimmed + " " + op + " ";
+      }
+    }
+
+    setRawText(nextVal);
+    if (onChange) onChange(nextVal);
+    inputRef.current?.focus();
+  };
+
+  const handleApplyCalculated = () => {
+    if (evalState.valid && evalState.result !== null) {
+      const finalStr = String(evalState.result);
+      setRawText(finalStr);
+      if (onChange) onChange(finalStr);
+      inputRef.current?.focus();
+    }
+  };
+
+  return (
+    <div className={`smart-amount-box ${type}`}>
+      <div className="smart-amount-label-row">
+        <label>
+          {type === "expense" && <span className="type-dot expense">🔻 Expense Amount</span>}
+          {type === "income" && <span className="type-dot income">🔺 Income Amount</span>}
+          {type === "neutral" && <span>{label}</span>}
+        </label>
+        {evalState.isExpression && evalState.valid && evalState.result !== null && (
+          <button type="button" className="smart-amount-apply-chip" onClick={handleApplyCalculated}>
+            <span>✨ = {currencySymbol} {evalState.result.toLocaleString("en-IN")}</span>
+            <small>Tap to use</small>
+          </button>
+        )}
+      </div>
+
+      <div className="smart-amount-input-row">
+        <span className="smart-currency-symbol">{currencySymbol}</span>
+        <input
+          ref={inputRef}
+          type="text"
+          placeholder={placeholder}
+          value={rawText}
+          onChange={handleInputChange}
+          autoFocus={autoFocus}
+          required={required}
+          className="smart-amount-input"
+          autoComplete="off"
+          spellCheck="false"
+        />
+      </div>
+
+      {evalState.isExpression && (
+        <div className="smart-amount-live-bar">
+          {evalState.error ? (
+            <div className="smart-amount-error-pill">
+              <Icons.AlertCircle size={13} /> {evalState.error}
+            </div>
+          ) : evalState.isIncomplete ? (
+            <div className="smart-amount-hint-pill">
+              <Icons.Clock size={13} /> Typing expression... (preview: {currencySymbol}{evalState.result?.toLocaleString("en-IN") || 0})
+            </div>
+          ) : (
+            <div className="smart-amount-success-pill" onClick={handleApplyCalculated}>
+              <Icons.CheckCircle2 size={13} /> Calculated amount: <b>{currencySymbol} {evalState.result?.toLocaleString("en-IN")}</b>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="smart-amount-operators-bar">
+        {[
+          { label: "+", val: "+" },
+          { label: "−", val: "-" },
+          { label: "×", val: "×" },
+          { label: "÷", val: "÷" },
+          { label: "%", val: "%" },
+          { label: "C", val: "C", isClear: true },
+          { label: "=", val: "=", isEqual: true }
+        ].map(btn => (
+          <button
+            key={btn.label}
+            type="button"
+            className={`smart-op-btn ${btn.isClear ? "clear" : ""} ${btn.isEqual ? "equal" : ""}`}
+            onClick={() => handleOperatorClick(btn.val)}
+            title={btn.isEqual ? "Calculate" : btn.isClear ? "Clear" : `Insert ${btn.label}`}
+          >
+            {btn.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ----------------------------------------------------
 // TRANSACTION FORM
 // ----------------------------------------------------
 function TransactionForm({ type, onSave, categories, initial, currencySymbol = "₹" }) {
@@ -2066,11 +2338,12 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
 
   const submit = e => {
     e.preventDefault();
-    const num = parseFloat(f.amount);
-    if (!isFinite(num) || isNaN(num) || num <= 0 || num > 1e12) {
-      alert("Please enter a valid positive amount.");
+    const evalRes = parseAndEvaluateAmount(f.amount);
+    if (!evalRes.valid || evalRes.result === null || evalRes.result <= 0 || evalRes.result > 1e12) {
+      alert(evalRes.error || "Please enter a valid positive amount.");
       return;
     }
+    const num = evalRes.result;
     if (!f.category || !isValidDateString(f.date)) {
       alert("Please select a valid category and date.");
       return;
@@ -2090,23 +2363,15 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
   return (
     <Card>
       <form onSubmit={submit} className="form">
-        <div className="amountbox">
-          <label>Amount</label>
-          <div>
-            <span>{currencySymbol}</span>
-            <input
-              autoFocus
-              type="number"
-              inputMode="decimal"
-              min="1"
-              step="any"
-              placeholder="0"
-              value={f.amount}
-              onChange={e => set("amount", e.target.value)}
-              required
-            />
-          </div>
-        </div>
+        <SmartAmountInput
+          value={f.amount}
+          onChange={val => set("amount", val)}
+          currencySymbol={currencySymbol}
+          type={type}
+          label={type === "expense" ? "Expense Amount" : "Income Amount"}
+          autoFocus
+          required
+        />
 
         <div className="formgrid">
           <Field label="Category / Source">
@@ -2208,11 +2473,161 @@ function Field({ label, children }) {
 }
 
 // ----------------------------------------------------
+// STATEMENT PREVIEW MODAL FOR ANDROID & DESKTOP
+// ----------------------------------------------------
+function ReportStatementModal({ result, money, userName, currencyCode, onDownload, onShare, onClose }) {
+  if (!result) return null;
+  const { monthName, filename, income, expense, savings, transactions, catBreakdown, blobUrl } = result;
+
+  return (
+    <div className="modalbg" onClick={onClose}>
+      <div
+        className="modal report-statement-sheet"
+        onClick={e => e.stopPropagation()}
+        style={{ maxWidth: "720px", width: "95vw", maxHeight: "90vh", display: "flex", flexDirection: "column", padding: 0 }}
+      >
+        <div className="modalhead" style={{ padding: "16px 20px 12px", borderBottom: "1px solid var(--border, #e5e9e5)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+            <div style={{ width: "36px", height: "36px", borderRadius: "10px", background: "var(--brand-bg, #e5f7f0)", color: "var(--brand, #087f5b)", display: "grid", placeItems: "center" }}>
+              <Icons.FileText size={20} />
+            </div>
+            <div>
+              <h3 style={{ margin: 0, fontSize: "16px" }}>Financial Statement Preview</h3>
+              <small style={{ color: "var(--text-muted, #7b857b)" }}>{monthName} • {userName}</small>
+            </div>
+          </div>
+          <button className="iconbtn" onClick={onClose} aria-label="Close Preview">✕</button>
+        </div>
+
+        <div style={{ padding: "20px", overflowY: "auto", flex: 1 }}>
+          {/* Header Banner */}
+          <div className="statement-header-banner">
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "4px" }}>
+                <span style={{ fontSize: "18px", fontWeight: 800, color: "#fff", letterSpacing: "0.5px" }}>{APP_NAME}</span>
+                <span style={{ fontSize: "11px", background: "rgba(255,255,255,0.2)", padding: "2px 6px", borderRadius: "6px", color: "#fff" }}>OFFLINE REPORT</span>
+              </div>
+              <p style={{ margin: 0, fontSize: "13px", opacity: 0.9, color: "#fff" }}>Monthly Financial Statement — {monthName}</p>
+            </div>
+            <div style={{ textAlign: "right", color: "#fff", fontSize: "12px", opacity: 0.9 }}>
+              <div><b>User:</b> {userName}</div>
+              <div><b>Generated:</b> {today()}</div>
+            </div>
+          </div>
+
+          {/* KPI Summary Grid */}
+          <div className="statement-kpi-grid">
+            <div className="statement-kpi-card income">
+              <span className="statement-kpi-label">TOTAL INCOME</span>
+              <b className="statement-kpi-val" style={{ color: "#0f9f6e" }}>{money(income)}</b>
+            </div>
+            <div className="statement-kpi-card expense">
+              <span className="statement-kpi-label">TOTAL EXPENSE</span>
+              <b className="statement-kpi-val" style={{ color: "#ef4444" }}>{money(expense)}</b>
+            </div>
+            <div className="statement-kpi-card savings">
+              <span className="statement-kpi-label">NET SAVINGS / BALANCE</span>
+              <b className="statement-kpi-val" style={{ color: savings >= 0 ? "#0f9f6e" : "#ef4444" }}>{money(savings)}</b>
+            </div>
+          </div>
+
+          {/* Category Breakdown */}
+          {catBreakdown && catBreakdown.length > 0 && (
+            <div style={{ marginTop: "20px" }}>
+              <h4 style={{ margin: "0 0 10px", fontSize: "14px", fontWeight: 700 }}>Expense Breakdown by Category</h4>
+              <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                {catBreakdown.map(([cat, amt]) => {
+                  const pct = expense > 0 ? Math.round((amt / expense) * 100) : 0;
+                  return (
+                    <div key={cat} style={{ background: "var(--card-subtle, #f8faf8)", padding: "8px 12px", borderRadius: "8px", border: "1px solid var(--border-subtle, #edf0ed)" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "13px", marginBottom: "4px" }}>
+                        <span style={{ fontWeight: 600 }}>{cat}</span>
+                        <span><b>{money(amt)}</b> <small style={{ color: "var(--text-muted, #7b857b)" }}>({pct}%)</small></span>
+                      </div>
+                      <div style={{ height: "6px", background: "var(--border, #e5e9e5)", borderRadius: "3px", overflow: "hidden" }}>
+                        <div style={{ height: "100%", width: `${pct}%`, background: "var(--brand, #0f9f6e)", borderRadius: "3px" }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Transactions Ledger Table */}
+          <div style={{ marginTop: "24px" }}>
+            <h4 style={{ margin: "0 0 10px", fontSize: "14px", fontWeight: 700 }}>Transaction Ledger ({transactions?.length || 0} entries)</h4>
+            {transactions && transactions.length > 0 ? (
+              <div style={{ overflowX: "auto" }}>
+                <table className="statement-table">
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>Category</th>
+                      <th>Payment</th>
+                      <th>Notes / Description</th>
+                      <th style={{ textAlign: "right" }}>Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {transactions.map(t => (
+                      <tr key={t.id}>
+                        <td style={{ whiteSpace: "nowrap", fontSize: "12px" }}>{t.date}</td>
+                        <td style={{ fontWeight: 600 }}>{t.category}</td>
+                        <td style={{ fontSize: "12px" }}>{t.method || "Cash"}</td>
+                        <td style={{ fontSize: "12px", color: "var(--text-muted, #667066)" }}>
+                          {t.description || t.notes || "—"}
+                        </td>
+                        <td style={{ textAlign: "right", fontWeight: 700, color: t.type === "income" ? "#0f9f6e" : "#ef4444", whiteSpace: "nowrap" }}>
+                          {t.type === "income" ? "+" : "-"} {money(t.amount)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p style={{ color: "var(--text-muted, #7b857b)", fontSize: "13px" }}>No transactions recorded for this month.</p>
+            )}
+          </div>
+        </div>
+
+        {/* Footer Actions */}
+        <div className="report-preview-actions">
+          <button className="primary" onClick={onDownload} style={{ flex: 1, minHeight: "46px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}>
+            <Icons.Download size={18} /> Download / Save PDF
+          </button>
+          <button className="secondary" onClick={onShare} style={{ flex: 1, minHeight: "46px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}>
+            <Icons.Share2 size={18} /> Share PDF
+          </button>
+          {!Capacitor.isNativePlatform() && blobUrl && (
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => window.open(blobUrl, "_blank")}
+              title="Open raw PDF in new browser tab"
+              style={{ minHeight: "46px", display: "flex", alignItems: "center", justifyContent: "center", gap: "6px", padding: "0 12px" }}
+            >
+              <Icons.ExternalLink size={16} /> Open PDF
+            </button>
+          )}
+          <button className="secondary" onClick={onClose} style={{ minHeight: "46px", padding: "0 16px" }}>
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ----------------------------------------------------
 // FULLY FIXED MONTH-WISE OFFLINE PDF FINANCIAL REPORTS
 // ----------------------------------------------------
 function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
   const [selectedMonth, setSelectedMonth] = useState(today().slice(0, 7));
-  const [generatedResult, setGeneratedResult] = useState(null); // { doc, blobUrl, nativeUri, filename, monthName, income, expense, savings }
+  const [generatedResult, setGeneratedResult] = useState(null);
+  const [showPreviewModal, setShowPreviewModal] = useState(false);
+  const [isGenerating, setIsGenerating] = useState(false);
 
   // Filter transactions for chosen month
   const monthTransactions = useMemo(() => {
@@ -2223,7 +2638,18 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
   const monthExpense = monthTransactions.filter(x => x.type === "expense").reduce((s, x) => s + Number(x.amount), 0);
   const monthSavings = monthIncome - monthExpense;
 
+  const catBreakdown = useMemo(() => {
+    const catMap = {};
+    monthTransactions
+      .filter(x => x.type === "expense")
+      .forEach(x => {
+        catMap[x.category] = (catMap[x.category] || 0) + Number(x.amount);
+      });
+    return Object.entries(catMap).sort((a, b) => b[1] - a[1]);
+  }, [monthTransactions]);
+
   const handleGenerateReport = async () => {
+    setIsGenerating(true);
     try {
       const logoBase64 = await getAppLogoBase64();
       const doc = buildMonthlyPDFDocument({
@@ -2238,107 +2664,54 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
 
       const filename = getPDFFilename(selectedMonth);
       const monthName = getMonthYearLabel(selectedMonth);
-      let nativeUri = null;
+      const base64Data = doc.output("datauristring").split(",")[1];
+      
       let blobUrl = null;
-
-      if (Capacitor.isNativePlatform()) {
-        try {
-          const base64Data = doc.output("datauristring").split(",")[1];
-          await Filesystem.writeFile({
-            path: filename,
-            data: base64Data,
-            directory: Directory.Cache,
-            recursive: true
-          });
-          const uriResult = await Filesystem.getUri({
-            path: filename,
-            directory: Directory.Cache
-          });
-          nativeUri = uriResult.uri;
-        } catch (fsErr) {
-          console.error("Filesystem save error:", fsErr);
-        }
-      }
-
-      // Also create web blobUrl for browser testing
       try {
         const blob = doc.output("blob");
         blobUrl = URL.createObjectURL(blob);
-      } catch {}
+      } catch (e) {}
 
       setGeneratedResult({
         doc,
+        base64Data,
         blobUrl,
-        nativeUri,
         filename,
         monthName,
         income: monthIncome,
         expense: monthExpense,
         savings: monthSavings,
-        txCount: monthTransactions.length
+        transactions: monthTransactions,
+        catBreakdown
       });
 
       notify(`PDF Report for ${monthName} generated!`);
     } catch (err) {
       console.error("PDF generation failed:", err);
       alert("Unable to generate PDF report. Please try again. Your financial data has not been changed.");
-    }
-  };
-
-  const handlePreview = async () => {
-    if (!generatedResult) return;
-    try {
-      if (Capacitor.isNativePlatform() && generatedResult.nativeUri) {
-        await Share.share({
-          title: generatedResult.filename,
-          url: generatedResult.nativeUri,
-          dialogTitle: "Preview / Open PDF Report"
-        });
-      } else if (generatedResult.blobUrl) {
-        window.open(generatedResult.blobUrl, "_blank");
-      } else {
-        handleDownload();
-      }
-    } catch (e) {
-      console.warn("Preview share fallback:", e);
-      handleDownload();
+    } finally {
+      setIsGenerating(false);
     }
   };
 
   const handleDownload = async () => {
     if (!generatedResult) return;
     try {
-      if (Capacitor.isNativePlatform()) {
-        let uriToShare = generatedResult.nativeUri;
-        if (!uriToShare) {
-          const base64Data = generatedResult.doc.output("datauristring").split(",")[1];
-          await Filesystem.writeFile({
-            path: generatedResult.filename,
-            data: base64Data,
-            directory: Directory.Cache,
-            recursive: true
-          });
-          const uriResult = await Filesystem.getUri({
-            path: generatedResult.filename,
-            directory: Directory.Cache
-          });
-          uriToShare = uriResult.uri;
-        }
+      const result = await exportAndSaveFile({
+        filename: generatedResult.filename,
+        base64Data: generatedResult.base64Data,
+        mimeType: "application/pdf",
+        dialogTitle: "Save / Download Kharcha Book Report"
+      });
 
-        await Share.share({
-          title: generatedResult.filename,
-          text: `Kharcha Book Monthly Financial Report (${generatedResult.monthName})`,
-          url: uriToShare,
-          dialogTitle: "Save / Share Report PDF"
-        });
-        notify("PDF Report ready to save/share!");
-      } else {
-        generatedResult.doc.save(generatedResult.filename);
-        notify("PDF Report downloaded!");
+      if (result.success) {
+        notify("✓ Report downloaded successfully");
+      } else if (result.error && !result.canceled) {
+        notify("Unable to export report. Please try again.");
       }
-    } catch {
-      downloadBlob(new Blob([generatedResult.doc.output("arraybuffer")], { type: "application/pdf" }), generatedResult.filename);
-      notify("PDF Report downloaded!");
+    } catch (err) {
+      console.error("Report download error:", err);
+      notify("Unable to export report. Please try again.");
     }
   };
 
@@ -2347,38 +2720,19 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
     try {
       const summaryText = `📊 ${APP_NAME} Report (${generatedResult.monthName}) for ${userName}\n• Total Income: ${money(generatedResult.income)}\n• Total Expense: ${money(generatedResult.expense)}\n• Net Savings: ${money(generatedResult.savings)}\n\nGenerated with ${APP_NAME} Offline App.`;
 
-      if (Capacitor.isNativePlatform()) {
-        let uriToShare = generatedResult.nativeUri;
-        if (!uriToShare) {
-          const base64Data = generatedResult.doc.output("datauristring").split(",")[1];
-          await Filesystem.writeFile({
-            path: generatedResult.filename,
-            data: base64Data,
-            directory: Directory.Cache,
-            recursive: true
-          });
-          const uriResult = await Filesystem.getUri({
-            path: generatedResult.filename,
-            directory: Directory.Cache
-          });
-          uriToShare = uriResult.uri;
-        }
+      const result = await exportAndSaveFile({
+        filename: generatedResult.filename,
+        base64Data: generatedResult.base64Data,
+        mimeType: "application/pdf",
+        dialogTitle: "Share Monthly Report",
+        text: summaryText
+      });
 
-        await Share.share({
-          title: `${APP_NAME} - ${generatedResult.monthName}`,
-          text: summaryText,
-          url: uriToShare,
-          dialogTitle: "Share Monthly Report"
-        });
-      } else if (navigator.share) {
-        await navigator.share({
-          title: `${APP_NAME} - ${generatedResult.monthName}`,
-          text: summaryText
-        });
-      } else {
-        handleDownload();
+      if (result.success) {
+        notify("Report ready to share!");
       }
-    } catch {
+    } catch (err) {
+      console.error("Share error:", err);
       handleDownload();
     }
   };
@@ -2404,15 +2758,20 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
           </Field>
 
           <div>
-            <button className="primary" onClick={handleGenerateReport} style={{ width: "100%", minHeight: "48px", fontSize: "15px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}>
-              <Icons.FileText size={18} /> Generate PDF Report
+            <button
+              className="primary"
+              onClick={handleGenerateReport}
+              disabled={isGenerating}
+              style={{ width: "100%", minHeight: "48px", fontSize: "15px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}
+            >
+              <Icons.FileText size={18} /> {isGenerating ? "Generating Report..." : "Generate PDF Report"}
             </button>
           </div>
         </div>
       </Card>
 
-      {/* Generated Report Success Modal */}
-      {generatedResult && (
+      {/* Generated Report Success Dialog */}
+      {generatedResult && !showPreviewModal && (
         <Modal onClose={() => setGeneratedResult(null)} title="Report Generated Successfully">
           <div style={{ textAlign: "center", padding: "10px 0" }}>
             <div style={{ width: "56px", height: "56px", borderRadius: "16px", background: "#e5f7f0", color: "#087f5b", display: "grid", placeItems: "center", margin: "0 auto 12px" }}>
@@ -2445,10 +2804,10 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
               <button
                 type="button"
                 className="secondary"
-                onClick={handlePreview}
+                onClick={() => setShowPreviewModal(true)}
                 style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "6px", minHeight: "46px" }}
               >
-                <Icons.Eye size={18} /> Preview PDF
+                <Icons.Eye size={18} /> Preview Statement
               </button>
 
               <button className="primary" onClick={handleDownload} style={{ minHeight: "46px" }}>
@@ -2466,6 +2825,19 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
             </div>
           </div>
         </Modal>
+      )}
+
+      {/* Full Screen / Responsive Financial Statement Preview Modal */}
+      {showPreviewModal && generatedResult && (
+        <ReportStatementModal
+          result={generatedResult}
+          money={money}
+          userName={userName}
+          currencyCode={currencyCode}
+          onDownload={handleDownload}
+          onShare={handleShare}
+          onClose={() => setShowPreviewModal(false)}
+        />
       )}
     </>
   );
@@ -2551,378 +2923,791 @@ function Analytics({ tx, month, setMonth, money }) {
 }
 
 // ----------------------------------------------------
-// MONTHLY BUDGETS
+// ENHANCED MONTHLY BUDGETS (AUTOMATIC CATEGORY TRACKING)
 // ----------------------------------------------------
 function Budgets({ data, setData, notify, money, month, setMonth }) {
-  const [name, setName] = useState("Food");
-  const [amount, setAmount] = useState("");
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [editingBudget, setEditingBudget] = useState(null);
+  const [selectedCat, setSelectedCat] = useState("Food");
+  const [budgetAmount, setBudgetAmount] = useState("");
+  const [showCalc, setShowCalc] = useState(false);
 
-  const spent = c =>
-    (data.transactions || [])
-      .filter(x => x.type === "expense" && x.category === c && x.date && x.date.startsWith(month))
+  // Available categories list
+  const catList = useMemo(() => {
+    const defaultCats = DEFAULT_EXPENSE_CATS.map(c => c.name);
+    const customCats = (data.categories || []).filter(c => typeof c === "string" || c.type === "expense").map(c => typeof c === "string" ? c : c.name);
+    return [...new Set([...defaultCats, ...customCats])];
+  }, [data.categories]);
+
+  // Expenses strictly for active month
+  const monthExpenses = useMemo(() => {
+    return (data.transactions || []).filter(x => x.type === "expense" && x.date && x.date.startsWith(month));
+  }, [data.transactions, month]);
+
+  // Dynamic category spent calculation
+  const getCategorySpent = catName => {
+    return monthExpenses
+      .filter(x => x.category === catName)
       .reduce((s, x) => s + Number(x.amount), 0);
+  };
 
-  const add = e => {
+  // Active budgets for the month
+  const activeBudgets = useMemo(() => {
+    return (data.budgets || []).map(b => {
+      const spent = getCategorySpent(b.category);
+      const limit = Number(b.amount) || 1;
+      const remaining = limit - spent;
+      const percent = Math.round((spent / limit) * 100);
+      return {
+        ...b,
+        spent,
+        remaining,
+        percent
+      };
+    });
+  }, [data.budgets, monthExpenses]);
+
+  // Overall totals
+  const totalBudget = activeBudgets.reduce((s, b) => s + Number(b.amount), 0);
+  const totalSpent = activeBudgets.reduce((s, b) => s + b.spent, 0);
+  const totalRemaining = totalBudget - totalSpent;
+  const overallPercent = totalBudget > 0 ? Math.round((totalSpent / totalBudget) * 100) : 0;
+
+  const handleOpenAdd = () => {
+    setEditingBudget(null);
+    setSelectedCat(catList[0] || "Food");
+    setBudgetAmount("");
+    setShowAddModal(true);
+  };
+
+  const handleOpenEdit = b => {
+    setEditingBudget(b);
+    setSelectedCat(b.category);
+    setBudgetAmount(String(b.amount));
+    setShowAddModal(true);
+  };
+
+  const handleSaveBudget = e => {
     e.preventDefault();
-    if (Number(amount) > 0) {
+    const evalRes = parseAndEvaluateAmount(budgetAmount);
+    if (!evalRes.valid || evalRes.result === null || evalRes.result <= 0) {
+      return alert(evalRes.error || "Please enter a valid budget amount");
+    }
+    const val = evalRes.result;
+
+    if (editingBudget) {
       setData(d => ({
         ...d,
-        budgets: [...d.budgets, { id: uid(), category: name, amount: Number(amount), month }]
+        budgets: (d.budgets || []).map(b => (b.id === editingBudget.id ? { ...b, category: selectedCat, amount: val, month } : b))
       }));
-      setAmount("");
-      notify("Budget added");
+      notify(`Budget for ${selectedCat} updated`);
+    } else {
+      // If budget already exists for this category, update it
+      const exists = (data.budgets || []).some(b => b.category === selectedCat);
+      if (exists) {
+        setData(d => ({
+          ...d,
+          budgets: (d.budgets || []).map(b => (b.category === selectedCat ? { ...b, amount: val, month } : b))
+        }));
+        notify(`Budget limit for ${selectedCat} updated`);
+      } else {
+        const newBudget = {
+          id: uid(),
+          category: selectedCat,
+          amount: val,
+          month
+        };
+        setData(d => ({
+          ...d,
+          budgets: [...(d.budgets || []), newBudget]
+        }));
+        notify(`Budget for ${selectedCat} created`);
+      }
+    }
+
+    setShowAddModal(false);
+  };
+
+  const handleDeleteBudget = id => {
+    if (confirm("Delete this budget limit? Your expenses will not be deleted.")) {
+      setData(d => ({
+        ...d,
+        budgets: (d.budgets || []).filter(b => b.id !== id)
+      }));
+      notify("Budget deleted");
     }
   };
 
-  const catList = [
-    ...new Set(data.categories.map(c => (typeof c === "string" ? c : c.name)))
-  ];
-
   return (
     <>
-      <div className="monthpick" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <label>
+      {/* Month Picker & Header */}
+      <div className="monthpick" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px", flexWrap: "wrap", gap: "10px" }}>
+        <label style={{ display: "flex", alignItems: "center", gap: "8px" }}>
           <span>Budget Month:</span>
           <input type="month" value={month} onChange={e => setMonth(e.target.value)} />
         </label>
+        <button
+          className="primary"
+          style={{ fontSize: "13px", padding: "8px 14px", minHeight: "38px", display: "inline-flex", alignItems: "center", gap: "6px" }}
+          onClick={handleOpenAdd}
+        >
+          <Icons.Plus size={16} /> New Budget
+        </button>
       </div>
 
-      <Card>
-        <form className="inlineform" onSubmit={add}>
-          <select value={name} onChange={e => setName(e.target.value)}>
-            {catList.map(c => (
-              <option key={c}>{c}</option>
-            ))}
-          </select>
-          <input
-            type="number"
-            min="1"
-            placeholder="Budget amount"
-            value={amount}
-            onChange={e => setAmount(e.target.value)}
-            required
-          />
-          <button className="primary" type="submit">
-            Add Budget
-          </button>
-        </form>
-      </Card>
+      {/* Monthly Budget Summary Banner */}
+      <div className="budget-summary-banner">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "10px" }}>
+          <div>
+            <span style={{ fontSize: "12px", letterSpacing: "0.8px", textTransform: "uppercase", opacity: 0.9, fontWeight: 700 }}>
+              MONTHLY BUDGET OVERVIEW ({getMonthYearLabel(month)})
+            </span>
+            <h2 style={{ fontSize: "28px", fontWeight: 800, margin: "4px 0 0", color: "#fff" }}>
+              {money(totalSpent)} <small style={{ fontSize: "16px", opacity: 0.85 }}>of {money(totalBudget)}</small>
+            </h2>
+          </div>
+          <div style={{ background: "rgba(255,255,255,0.2)", padding: "6px 12px", borderRadius: "10px", fontSize: "13px", fontWeight: 800 }}>
+            {overallPercent}% Used
+          </div>
+        </div>
 
+        <div className="bar" style={{ marginTop: "14px", height: "10px", background: "rgba(255,255,255,0.25)" }}>
+          <i
+            style={{
+              width: `${Math.min(100, overallPercent)}%`,
+              background: overallPercent >= 100 ? "#ef4444" : overallPercent >= 80 ? "#f59e0b" : "#ffffff",
+              boxShadow: "0 0 10px rgba(255,255,255,0.5)"
+            }}
+          />
+        </div>
+
+        <div className="budget-kpi-grid">
+          <div className="budget-kpi-box">
+            <small>TOTAL BUDGET</small>
+            <b>{money(totalBudget)}</b>
+          </div>
+          <div className="budget-kpi-box">
+            <small>TOTAL SPENT</small>
+            <b>{money(totalSpent)}</b>
+          </div>
+          <div className="budget-kpi-box">
+            <small>{totalRemaining >= 0 ? "REMAINING" : "OVERSPENT"}</small>
+            <b style={{ color: totalRemaining >= 0 ? "#ffffff" : "#fca5a5" }}>
+              {money(Math.abs(totalRemaining))}
+            </b>
+          </div>
+        </div>
+      </div>
+
+      {/* Add / Edit Budget Modal */}
+      {showAddModal && (
+        <Modal onClose={() => setShowAddModal(false)} title={editingBudget ? "Edit Category Budget" : "Create Category Budget"}>
+          <form onSubmit={handleSaveBudget} className="form">
+            <Field label="Expense Category">
+              <select
+                value={selectedCat}
+                onChange={e => setSelectedCat(e.target.value)}
+                disabled={!!editingBudget}
+              >
+                {catList.map(c => (
+                  <option key={c}>{c}</option>
+                ))}
+              </select>
+            </Field>
+
+            <SmartAmountInput
+              value={budgetAmount}
+              onChange={setBudgetAmount}
+              type="expense"
+              label="Monthly Budget Limit"
+              required
+              autoFocus
+            />
+
+            <p style={{ fontSize: "12px", color: "var(--text-muted, #7b857b)", margin: "8px 0 16px" }}>
+              💡 Every expense recorded in <b>{selectedCat}</b> automatically counts toward this budget.
+            </p>
+
+            <div style={{ display: "flex", gap: "10px", justifyContent: "flex-end" }}>
+              <button type="button" className="secondary" onClick={() => setShowAddModal(false)}>
+                Cancel
+              </button>
+              <button type="submit" className="primary">
+                {editingBudget ? "Update Budget" : "Save Budget"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {/* Category Budgets Grid */}
       <div className="cardsgrid">
-        {data.budgets.map(b => {
-          const s = spent(b.category);
-          const p = Math.round((s / (b.amount || 1)) * 100);
+        {activeBudgets.map(b => {
+          const isOver = b.spent > b.amount;
+          const isNear = !isOver && b.percent >= 80;
           return (
-            <Card key={b.id}>
-              <div className="cardhead">
-                <h3>{b.category}</h3>
-                <button
-                  title="Delete Budget"
-                  onClick={() => setData(d => ({ ...d, budgets: d.budgets.filter(x => x.id !== b.id) }))}
-                >
-                  <Icons.Trash2 size={16} />
-                </button>
+            <div key={b.id} className="budget-card-new">
+              <div className="cardhead" style={{ marginBottom: "6px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                  <h3 style={{ margin: 0, fontSize: "16px" }}>{b.category}</h3>
+                </div>
+                <div style={{ display: "flex", gap: "4px" }}>
+                  <button title="Edit Budget" onClick={() => handleOpenEdit(b)} className="iconbtn" style={{ width: "32px", height: "32px" }}>
+                    <Icons.Pencil size={15} />
+                  </button>
+                  <button title="Delete Budget" onClick={() => handleDeleteBudget(b.id)} className="iconbtn" style={{ width: "32px", height: "32px" }}>
+                    <Icons.Trash2 size={15} />
+                  </button>
+                </div>
               </div>
-              <b>
-                {money(s)} / {money(b.amount)}
-              </b>
-              <div className="bar">
+
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+                <b style={{ fontSize: "18px" }}>{money(b.spent)}</b>
+                <span style={{ fontSize: "13px", color: "var(--text-muted, #7b857b)" }}>limit {money(b.amount)}</span>
+              </div>
+
+              <div className="bar" style={{ height: "8px", margin: "4px 0" }}>
                 <i
-                  className={p >= 100 ? "danger" : p >= 80 ? "warning" : ""}
-                  style={{ width: Math.min(100, p) + "%" }}
+                  className={isOver ? "danger" : isNear ? "warning" : ""}
+                  style={{ width: `${Math.min(100, b.percent)}%` }}
                 />
               </div>
-              <small style={{ display: "block", marginTop: "6px", fontWeight: 600, color: p >= 100 ? "#ef4444" : p >= 80 ? "#f59e0b" : "#0f9f6e" }}>
-                {p >= 100 ? "⚠️ Budget exceeded" : `${p}% used`}
-              </small>
-            </Card>
+
+              <div>
+                <span className={`budget-status-pill ${isOver ? "danger" : isNear ? "warning" : "normal"}`}>
+                  {isOver
+                    ? `⚠️ Exceeded by ${money(b.spent - b.amount)} (${b.percent}%)`
+                    : isNear
+                    ? `⚠️ ${money(b.remaining)} remaining (${b.percent}% - near limit)`
+                    : `✓ ${money(b.remaining)} remaining (${b.percent}%)`}
+                </span>
+              </div>
+            </div>
           );
         })}
       </div>
-      {!data.budgets.length && <Empty text="No budgets yet. Create your first monthly budget." />}
+
+      {!activeBudgets.length && (
+        <Empty text="No budgets set up yet. Tap '+ New Budget' to set limits for Shopping, Food, Travel, etc." />
+      )}
     </>
   );
 }
 
 // ----------------------------------------------------
-// SAVINGS & GOALS TRACKER (TRACKED SEPARATELY FROM BALANCE)
+// ENHANCED SAVINGS & GOALS TRACKER
 // ----------------------------------------------------
 function Goals({ data, setData, notify, money }) {
-  const [savingsInput, setSavingsInput] = useState("");
+  const [selectedPeriod, setSelectedPeriod] = useState("3m"); // "thisMonth", "3m", "6m", "year", "all"
+  const [showAddGoalModal, setShowAddGoalModal] = useState(false);
+  const [editingGoal, setEditingGoal] = useState(null);
   const [goalName, setGoalName] = useState("");
   const [goalTarget, setGoalTarget] = useState("");
-  const [showAddGoalModal, setShowAddGoalModal] = useState(false);
+  const [goalSaved, setGoalSaved] = useState("");
+  const [goalCategory, setGoalCategory] = useState("General");
+  const [goalIcon, setGoalIcon] = useState("🎯");
+  const [goalTargetDate, setGoalTargetDate] = useState("");
+  const [showGoalCalc, setShowGoalCalc] = useState(false);
 
-  // Total savings value
-  const directSavings = Number(data.savings) || 0;
-  const goalsSaved = (data.goals || []).reduce((s, g) => s + (Number(g.saved) || 0), 0);
-  const totalSavings = directSavings + goalsSaved;
+  // Add Savings Modal State
+  const [contributeGoal, setContributeGoal] = useState(null);
+  const [contribAmount, setContribAmount] = useState("");
+  const [contribNote, setContribNote] = useState("");
+  const [showContribCalc, setShowContribCalc] = useState(false);
 
-  // Add to separate savings (Does NOT affect Total Balance, Income, or Expense)
-  const handleAddSavings = e => {
-    e?.preventDefault();
-    const val = Number(savingsInput);
-    if (!val || val <= 0) return alert("Please enter a valid amount to save");
+  const tx = data.transactions || [];
+  const currentMonthStr = today().slice(0, 7);
 
-    setData(d => ({
-      ...d,
-      savings: (Number(d.savings) || 0) + val
-    }));
+  // This Month Savings Calculation: Savings = Total Income - Total Expenses
+  const thisMonthIncome = tx.filter(x => x.type === "income" && x.date && x.date.startsWith(currentMonthStr)).reduce((s, x) => s + Number(x.amount), 0);
+  const thisMonthExpense = tx.filter(x => x.type === "expense" && x.date && x.date.startsWith(currentMonthStr)).reduce((s, x) => s + Number(x.amount), 0);
+  const thisMonthSavings = thisMonthIncome - thisMonthExpense;
+  const thisMonthSavingsRate = thisMonthIncome > 0 ? Math.round((Math.max(0, thisMonthSavings) / thisMonthIncome) * 100) : 0;
 
-    setSavingsInput("");
-    notify(`Added ${money(val)} to Savings!`);
-  };
-
-  const handleWithdrawSavings = () => {
-    const val = Number(prompt(`Current Direct Savings: ${money(directSavings)}\nEnter amount to withdraw / adjust from savings:`));
-    if (val > 0) {
-      if (val > directSavings) {
-        alert("Cannot withdraw more than available direct savings amount.");
-        return;
-      }
-      setData(d => ({
-        ...d,
-        savings: Math.max(0, directSavings - val)
-      }));
-      notify(`Withdrew ${money(val)} from Savings`);
+  // Historical Savings per Month
+  const savingsHistory = useMemo(() => {
+    const monthMap = {};
+    for (const t of tx) {
+      if (!t.date) continue;
+      const m = t.date.slice(0, 7);
+      if (!monthMap[m]) monthMap[m] = { income: 0, expense: 0 };
+      if (t.type === "income") monthMap[m].income += Number(t.amount);
+      if (t.type === "expense") monthMap[m].expense += Number(t.amount);
     }
-  };
 
-  const addGoal = e => {
-    e.preventDefault();
-    const targetNum = Number(goalTarget);
-    if (!goalName.trim()) return alert("Please enter goal name");
-    if (!targetNum || targetNum <= 0) return alert("Please enter valid target amount");
+    const months = Object.keys(monthMap).sort().reverse();
+    let filteredMonths = months;
 
-    setData(d => ({
-      ...d,
-      goals: [...(d.goals || []), { id: uid(), name: goalName.trim(), target: targetNum, saved: 0 }]
-    }));
+    if (selectedPeriod === "thisMonth") {
+      filteredMonths = months.filter(m => m === currentMonthStr);
+    } else if (selectedPeriod === "3m") {
+      filteredMonths = months.slice(0, 3);
+    } else if (selectedPeriod === "6m") {
+      filteredMonths = months.slice(0, 6);
+    } else if (selectedPeriod === "year") {
+      const thisYear = currentMonthStr.slice(0, 4);
+      filteredMonths = months.filter(m => m.startsWith(thisYear));
+    }
+
+    return filteredMonths.map(m => {
+      const inc = monthMap[m]?.income || 0;
+      const exp = monthMap[m]?.expense || 0;
+      const sav = inc - exp;
+      const rate = inc > 0 ? Math.round((Math.max(0, sav) / inc) * 100) : 0;
+      return {
+        month: m,
+        monthName: getMonthYearLabel(m),
+        income: inc,
+        expense: exp,
+        savings: sav,
+        rate
+      };
+    });
+  }, [tx, selectedPeriod, currentMonthStr]);
+
+  const EMOJI_OPTIONS = ["🎯", "💻", "✈️", "🚗", "🏠", "📱", "🎓", "💍", "🏖️", "💰", "🏆", "🚲", "🎸", "⌚", "🎮", "🛡️"];
+
+  const handleOpenCreateGoal = () => {
+    setEditingGoal(null);
     setGoalName("");
     setGoalTarget("");
-    setShowAddGoalModal(false);
-    notify("Savings goal created");
+    setGoalSaved("");
+    setGoalCategory("General");
+    setGoalIcon("🎯");
+    setGoalTargetDate("");
+    setShowAddGoalModal(true);
   };
 
-  const addMoneyToGoal = g => {
-    const v = Number(prompt(`Add money towards ${g.name} goal:`));
-    if (v > 0) {
+  const handleOpenEditGoal = g => {
+    setEditingGoal(g);
+    setGoalName(g.name);
+    setGoalTarget(String(g.target));
+    setGoalSaved(String(g.saved || 0));
+    setGoalCategory(g.category || "General");
+    setGoalIcon(g.icon || "🎯");
+    setGoalTargetDate(g.targetDate || "");
+    setShowAddGoalModal(true);
+  };
+
+  const handleSaveGoal = e => {
+    e.preventDefault();
+    const evalRes = parseAndEvaluateAmount(goalTarget);
+    if (!evalRes.valid || evalRes.result === null || evalRes.result <= 0) {
+      return alert(evalRes.error || "Please enter a valid target amount");
+    }
+    const targetVal = evalRes.result;
+    const savedVal = Number(goalSaved) || 0;
+    if (!goalName.trim()) return alert("Please enter a goal name");
+
+    if (editingGoal) {
       setData(d => ({
         ...d,
-        goals: (d.goals || []).map(x => (x.id === g.id ? { ...x, saved: (Number(x.saved) || 0) + v } : x))
+        goals: (d.goals || []).map(g =>
+          g.id === editingGoal.id
+            ? {
+                ...g,
+                name: goalName.trim(),
+                target: targetVal,
+                saved: savedVal,
+                category: goalCategory.trim() || "General",
+                icon: goalIcon,
+                targetDate: goalTargetDate
+              }
+            : g
+        )
       }));
-      notify(`Added ${money(v)} to ${g.name}`);
+      notify(`Goal "${goalName}" updated`);
+    } else {
+      const newGoal = {
+        id: uid(),
+        name: goalName.trim(),
+        target: targetVal,
+        saved: savedVal,
+        category: goalCategory.trim() || "General",
+        icon: goalIcon,
+        targetDate: goalTargetDate,
+        createdAt: today(),
+        contributions: savedVal > 0 ? [{ id: uid(), amount: savedVal, date: today(), note: "Initial savings" }] : []
+      };
+      setData(d => ({
+        ...d,
+        goals: [...(d.goals || []), newGoal]
+      }));
+      notify(`Goal "${goalName}" created!`);
     }
+
+    setShowAddGoalModal(false);
   };
 
-  const deleteGoal = id => {
+  const handleDeleteGoal = id => {
     if (confirm("Delete this savings goal?")) {
       setData(d => ({
         ...d,
-        goals: (d.goals || []).filter(x => x.id !== id)
+        goals: (d.goals || []).filter(g => g.id !== id)
       }));
       notify("Goal removed");
     }
   };
 
+  const handleAddContribution = e => {
+    e.preventDefault();
+    const evalRes = parseAndEvaluateAmount(contribAmount);
+    if (!evalRes.valid || evalRes.result === null || evalRes.result <= 0) {
+      return alert(evalRes.error || "Please enter a valid contribution amount");
+    }
+    const val = evalRes.result;
+    if (!contributeGoal) return;
+
+    const newContrib = {
+      id: uid(),
+      amount: val,
+      date: today(),
+      note: contribNote.trim() || "Savings added"
+    };
+
+    setData(d => ({
+      ...d,
+      goals: (d.goals || []).map(g =>
+        g.id === contributeGoal.id
+          ? {
+              ...g,
+              saved: (Number(g.saved) || 0) + val,
+              contributions: [newContrib, ...(g.contributions || [])]
+            }
+          : g
+      )
+    }));
+
+    notify(`Added ${money(val)} to ${contributeGoal.name}!`);
+    setContributeGoal(null);
+    setContribAmount("");
+    setContribNote("");
+  };
+
   return (
     <>
-      {/* Dedicated Savings Section */}
-      <Card style={{ background: "linear-gradient(135deg, #0f9f6e, #087f5b)", color: "#fff", padding: "24px", borderRadius: "20px", boxShadow: "0 8px 24px rgba(15, 159, 110, 0.25)" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+      {/* Purpose & Disclaimer Banner */}
+      <div className="savings-disclaimer">
+        <Icons.ShieldCheck size={20} style={{ flexShrink: 0 }} />
+        <span>
+          <b>Kharcha Book Savings & Goals:</b> Tracks your savings progress and planning. It does NOT hold, transfer, or store real money.
+        </span>
+      </div>
+
+      {/* This Month Savings Summary Card */}
+      <Card style={{ padding: "20px" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
           <div>
-            <span style={{ fontSize: "13px", letterSpacing: "1px", textTransform: "uppercase", opacity: 0.9, fontWeight: 700 }}>
-              TOTAL SAVINGS
-            </span>
-            <h1 style={{ fontSize: "36px", fontWeight: 900, margin: "6px 0 2px", color: "#fff" }}>
-              {money(totalSavings)}
-            </h1>
-            <p style={{ margin: 0, fontSize: "13px", opacity: 0.85 }}>
-              Tracked separately • Does not alter Total Balance
-            </p>
+            <h3 style={{ margin: 0, fontSize: "17px" }}>💰 This Month's Savings</h3>
+            <small style={{ color: "var(--text-muted, #7b857b)" }}>{getMonthYearLabel(currentMonthStr)} Overview</small>
           </div>
-          <div style={{ width: "52px", height: "52px", borderRadius: "16px", background: "rgba(255,255,255,0.2)", display: "grid", placeItems: "center" }}>
-            <Icons.PiggyBank size={30} color="#fff" />
+          <div style={{ background: "var(--brand-bg, #e5f7f0)", color: "var(--brand, #087f5b)", padding: "4px 10px", borderRadius: "8px", fontWeight: 800, fontSize: "13px" }}>
+            {thisMonthSavingsRate}% Savings Rate
           </div>
         </div>
 
-        {/* Quick Add Savings Form */}
-        <form onSubmit={handleAddSavings} style={{ marginTop: "20px", display: "flex", gap: "10px", flexWrap: "wrap" }}>
-          <input
-            type="number"
-            min="1"
-            step="any"
-            placeholder="Enter amount (e.g. 5000)"
-            value={savingsInput}
-            onChange={e => setSavingsInput(e.target.value)}
-            style={{
-              flex: 1,
-              minWidth: "180px",
-              height: "48px",
-              background: "#ffffff",
-              color: "#10231b",
-              borderRadius: "12px",
-              fontSize: "15px",
-              border: "none",
-              padding: "0 14px",
-              fontWeight: 600
-            }}
-            required
-          />
-          <button
-            type="submit"
-            style={{
-              background: "#ffffff",
-              color: "#087f5b",
-              fontWeight: 800,
-              padding: "0 20px",
-              height: "48px",
-              borderRadius: "12px",
-              fontSize: "14.5px",
-              display: "flex",
-              alignItems: "center",
-              gap: "6px",
-              boxShadow: "0 4px 12px rgba(0,0,0,0.15)"
-            }}
-          >
-            <Icons.Plus size={18} /> Add Savings
-          </button>
-        </form>
-
-        {/* Quick Amount Chips & Withdraw */}
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "14px", flexWrap: "wrap", gap: "8px" }}>
-          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-            {[500, 1000, 2000, 3000, 5000].map(amt => (
-              <button
-                key={amt}
-                type="button"
-                onClick={() => {
-                  setData(d => ({ ...d, savings: (Number(d.savings) || 0) + amt }));
-                  notify(`Added ${money(amt)} to Savings!`);
-                }}
-                style={{
-                  background: "rgba(255,255,255,0.2)",
-                  color: "#fff",
-                  padding: "4px 10px",
-                  borderRadius: "8px",
-                  fontSize: "12px",
-                  fontWeight: 700
-                }}
-              >
-                +{money(amt)}
-              </button>
-            ))}
+        <div className="savings-kpi-grid">
+          <div className="savings-kpi-card">
+            <small>INCOME</small>
+            <b style={{ color: "#0f9f6e" }}>{money(thisMonthIncome)}</b>
           </div>
-
-          {directSavings > 0 && (
-            <button
-              type="button"
-              onClick={handleWithdrawSavings}
-              style={{
-                background: "transparent",
-                color: "rgba(255,255,255,0.9)",
-                textDecoration: "underline",
-                fontSize: "12.5px",
-                fontWeight: 600,
-                padding: "4px 8px"
-              }}
-            >
-              Withdraw / Adjust
-            </button>
-          )}
+          <div className="savings-kpi-card">
+            <small>EXPENSES</small>
+            <b style={{ color: "#ef4444" }}>{money(thisMonthExpense)}</b>
+          </div>
+          <div className="savings-kpi-card">
+            <small>NET SAVED</small>
+            <b style={{ color: thisMonthSavings >= 0 ? "#0f9f6e" : "#ef4444" }}>
+              {money(thisMonthSavings)}
+            </b>
+          </div>
+          <div className="savings-kpi-card">
+            <small>SAVINGS RATE</small>
+            <b style={{ color: thisMonthSavingsRate >= 20 ? "#0f9f6e" : "#f59e0b" }}>
+              {thisMonthSavingsRate}%
+            </b>
+          </div>
         </div>
       </Card>
 
       {/* Target Savings Goals */}
-      <div style={{ marginTop: "22px" }}>
+      <div style={{ marginTop: "24px" }}>
         <div className="cardhead" style={{ marginBottom: "14px" }}>
           <div>
-            <h3 style={{ fontSize: "18px", margin: 0 }}>Target Savings Goals</h3>
-            <small style={{ color: "#7b857b" }}>Track savings targets for specific milestones.</small>
+            <h3 style={{ fontSize: "18px", margin: 0 }}>🎯 My Goals</h3>
+            <small style={{ color: "var(--text-muted, #7b857b)" }}>Track savings milestones and targets.</small>
           </div>
           <button
             className="primary"
-            style={{ fontSize: "13px", padding: "8px 14px", minHeight: "38px", display: "inline-flex", alignItems: "center", gap: "6px", whiteSpace: "nowrap", flexShrink: 0, minWidth: "max-content" }}
-            onClick={() => setShowAddGoalModal(true)}
+            style={{ fontSize: "13px", padding: "8px 14px", minHeight: "38px", display: "inline-flex", alignItems: "center", gap: "6px" }}
+            onClick={handleOpenCreateGoal}
           >
             <Icons.Plus size={16} /> New Goal
           </button>
         </div>
 
-        {showAddGoalModal && (
-          <Modal onClose={() => setShowAddGoalModal(false)} title="Create New Savings Goal">
-            <form onSubmit={addGoal} className="form">
-              <Field label="Goal Name">
-                <input
-                  placeholder="e.g. New Laptop, Emergency Fund, Vacation"
-                  value={goalName}
-                  onChange={e => setGoalName(e.target.value)}
-                  required
-                  autoFocus
-                />
-              </Field>
-              <Field label="Target Amount">
-                <input
-                  type="number"
-                  min="1"
-                  step="any"
-                  placeholder="e.g. 60000"
-                  value={goalTarget}
-                  onChange={e => setGoalTarget(e.target.value)}
-                  required
-                />
-              </Field>
-              <div style={{ display: "flex", gap: "10px", marginTop: "16px", justifyContent: "flex-end" }}>
-                <button type="button" className="secondary" onClick={() => setShowAddGoalModal(false)}>
-                  Cancel
-                </button>
-                <button type="submit" className="primary">
-                  Create Goal
-                </button>
-              </div>
-            </form>
-          </Modal>
-        )}
-
         <div className="cardsgrid">
           {(data.goals || []).map(g => {
             const savedAmt = Number(g.saved) || 0;
             const targetAmt = Number(g.target) || 1;
-            const p = Math.min(100, Math.round((savedAmt / targetAmt) * 100));
+            const remaining = Math.max(0, targetAmt - savedAmt);
+            const percent = Math.min(100, Math.round((savedAmt / targetAmt) * 100));
+            const isCompleted = savedAmt >= targetAmt;
+
             return (
-              <Card key={g.id}>
-                <div className="cardhead">
-                  <h3 style={{ fontSize: "16px" }}>🏆 {g.name}</h3>
-                  <button title="Delete Goal" onClick={() => deleteGoal(g.id)}>
-                    <Icons.Trash2 size={16} />
+              <div key={g.id} className="goal-card-new">
+                <div className="goal-head-row">
+                  <div className="goal-icon-box">{g.icon || "🎯"}</div>
+                  <div className="goal-info">
+                    <h4>{g.name}</h4>
+                    <span>{g.category || "General"} {g.targetDate ? `• Target: ${g.targetDate}` : ""}</span>
+                  </div>
+                  <div style={{ display: "flex", gap: "4px" }}>
+                    <button title="Edit Goal" onClick={() => handleOpenEditGoal(g)} className="iconbtn" style={{ width: "32px", height: "32px" }}>
+                      <Icons.Pencil size={14} />
+                    </button>
+                    <button title="Delete Goal" onClick={() => handleDeleteGoal(g.id)} className="iconbtn" style={{ width: "32px", height: "32px" }}>
+                      <Icons.Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="goal-amounts-row">
+                  <b>{money(savedAmt)}</b>
+                  <span style={{ color: "var(--text-muted, #7b857b)" }}>of {money(targetAmt)}</span>
+                </div>
+
+                <div className="bar" style={{ height: "9px" }}>
+                  <i
+                    style={{
+                      width: `${percent}%`,
+                      background: isCompleted ? "linear-gradient(90deg, #10b981, #34d399)" : "linear-gradient(90deg, #0f9f6e, #10b981)"
+                    }}
+                  />
+                </div>
+
+                {isCompleted ? (
+                  <div className="goal-completed-banner">
+                    <span>🎉</span>
+                    <span>Goal Completed! ({money(savedAmt)})</span>
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12.5px", color: "var(--text-muted, #7b857b)" }}>
+                    <span><b>{money(remaining)}</b> remaining</span>
+                    <span style={{ fontWeight: 700 }}>{percent}%</span>
+                  </div>
+                )}
+
+                <div className="goal-actions-row">
+                  <button
+                    className="primary"
+                    onClick={() => {
+                      setContributeGoal(g);
+                      setContribAmount("");
+                      setContribNote("");
+                    }}
+                  >
+                    <Icons.PlusCircle size={15} /> Add Savings
                   </button>
                 </div>
-                <h2 style={{ fontSize: "20px", margin: "8px 0" }}>
-                  {money(savedAmt)} <small style={{ color: "#7b857b", fontSize: "13px" }}>/ {money(targetAmt)}</small>
-                </h2>
-                <div className="bar">
-                  <i style={{ width: `${p}%` }} />
-                </div>
-                <div className="goalactions" style={{ marginTop: "12px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <button onClick={() => addMoneyToGoal(g)}>
-                    + Add to goal
-                  </button>
-                  <span style={{ fontWeight: 800, fontSize: "13px" }}>{p}%</span>
-                </div>
-              </Card>
+              </div>
             );
           })}
         </div>
-        {!(data.goals || []).length && !showAddGoalModal && (
-          <Empty text="No specific target goals yet. Click 'New Goal' above if you want to save for a target." />
+
+        {!(data.goals || []).length && (
+          <Empty text="No goals created yet. Tap '+ New Goal' to save toward a Laptop, Trip, Emergency Fund, etc." />
         )}
       </div>
+
+      {/* Savings History Breakdown */}
+      <div style={{ marginTop: "28px" }}>
+        <div className="cardhead" style={{ marginBottom: "12px" }}>
+          <div>
+            <h3 style={{ fontSize: "17px", margin: 0 }}>📊 Savings History</h3>
+            <small style={{ color: "var(--text-muted, #7b857b)" }}>Monthly savings and savings rate performance.</small>
+          </div>
+        </div>
+
+        <div className="chips" style={{ marginBottom: "14px" }}>
+          {[
+            ["thisMonth", "This Month"],
+            ["3m", "Last 3 Months"],
+            ["6m", "Last 6 Months"],
+            ["year", "This Year"],
+            ["all", "All Time"]
+          ].map(([id, label]) => (
+            <button
+              key={id}
+              className={selectedPeriod === id ? "chip active" : "chip"}
+              onClick={() => setSelectedPeriod(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <Card style={{ padding: "0", overflow: "hidden" }}>
+          {savingsHistory.length > 0 ? (
+            <div style={{ overflowX: "auto" }}>
+              <table className="statement-table">
+                <thead>
+                  <tr>
+                    <th>Month</th>
+                    <th>Income</th>
+                    <th>Expenses</th>
+                    <th>Saved Amount</th>
+                    <th style={{ textAlign: "right" }}>Savings Rate</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {savingsHistory.map(row => (
+                    <tr key={row.month}>
+                      <td style={{ fontWeight: 700 }}>{row.monthName}</td>
+                      <td style={{ color: "#0f9f6e", fontWeight: 600 }}>{money(row.income)}</td>
+                      <td style={{ color: "#ef4444", fontWeight: 600 }}>{money(row.expense)}</td>
+                      <td style={{ fontWeight: 800, color: row.savings >= 0 ? "#0f9f6e" : "#ef4444" }}>
+                        {row.savings >= 0 ? "+" : ""}{money(row.savings)}
+                      </td>
+                      <td style={{ textAlign: "right" }}>
+                        <span className="statement-pill">
+                          {row.rate}%
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div style={{ padding: "24px", textAlign: "center", color: "var(--text-muted, #7b857b)" }}>
+              No transaction history available for this period.
+            </div>
+          )}
+        </Card>
+      </div>
+
+      {/* Add / Edit Goal Modal */}
+      {showAddGoalModal && (
+        <Modal onClose={() => setShowAddGoalModal(false)} title={editingGoal ? "Edit Savings Goal" : "Create New Savings Goal"}>
+          <form onSubmit={handleSaveGoal} className="form">
+            <Field label="Goal Name">
+              <input
+                placeholder="e.g. New Laptop, Vacation Trip, Emergency Fund"
+                value={goalName}
+                onChange={e => setGoalName(e.target.value)}
+                required
+                autoFocus
+              />
+            </Field>
+
+            <Field label="Choose Goal Icon">
+              <div className="emoji-picker-grid">
+                {EMOJI_OPTIONS.map(em => (
+                  <button
+                    key={em}
+                    type="button"
+                    className={`emoji-btn ${goalIcon === em ? "active" : ""}`}
+                    onClick={() => setGoalIcon(em)}
+                  >
+                    {em}
+                  </button>
+                ))}
+              </div>
+            </Field>
+
+            <SmartAmountInput
+              value={goalTarget}
+              onChange={setGoalTarget}
+              type="income"
+              label="Target Amount"
+              placeholder="e.g. 70000"
+              required
+            />
+
+            <div className="formgrid">
+              <Field label="Category / Milestone">
+                <input
+                  placeholder="e.g. Electronics, Travel, Education"
+                  value={goalCategory}
+                  onChange={e => setGoalCategory(e.target.value)}
+                />
+              </Field>
+              <Field label="Target Date (Optional)">
+                <input
+                  type="date"
+                  value={goalTargetDate}
+                  onChange={e => setGoalTargetDate(e.target.value)}
+                />
+              </Field>
+            </div>
+
+            <div style={{ display: "flex", gap: "10px", marginTop: "18px", justifyContent: "flex-end" }}>
+              <button type="button" className="secondary" onClick={() => setShowAddGoalModal(false)}>
+                Cancel
+              </button>
+              <button type="submit" className="primary">
+                {editingGoal ? "Update Goal" : "Create Goal"}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+
+      {/* Add Savings Contribution Modal */}
+      {contributeGoal && (
+        <Modal onClose={() => setContributeGoal(null)} title={`Add Savings to ${contributeGoal.name}`}>
+          <form onSubmit={handleAddContribution} className="form">
+            <div style={{ padding: "12px 14px", background: "var(--card-subtle, #f8faf8)", borderRadius: "12px", border: "1px solid var(--border, #e5ebe5)", marginBottom: "16px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
+                <span style={{ fontSize: "13px", color: "var(--text-muted, #7b857b)" }}>Current Saved:</span>
+                <b>{money(contributeGoal.saved || 0)}</b>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <span style={{ fontSize: "13px", color: "var(--text-muted, #7b857b)" }}>Target Amount:</span>
+                <b>{money(contributeGoal.target)}</b>
+              </div>
+            </div>
+
+            <SmartAmountInput
+              value={contribAmount}
+              onChange={setContribAmount}
+              type="income"
+              label="Savings Contribution Amount"
+              placeholder="e.g. 5000"
+              autoFocus
+              required
+            />
+
+            <Field label="Note (Optional)">
+              <input
+                placeholder="e.g. Monthly salary savings, Gift money"
+                value={contribNote}
+                onChange={e => setContribNote(e.target.value)}
+              />
+            </Field>
+
+            <p style={{ fontSize: "11.5px", color: "var(--text-muted, #7b857b)", margin: "8px 0 16px" }}>
+              🔒 Savings contributions are tracked as planning goals and do not count as expense transactions.
+            </p>
+
+            <div style={{ display: "flex", gap: "10px", justifyContent: "flex-end" }}>
+              <button type="button" className="secondary" onClick={() => setContributeGoal(null)}>
+                Cancel
+              </button>
+              <button type="submit" className="primary">
+                + Add Savings
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </>
   );
 }
 
 // ----------------------------------------------------
-// KHATA & DEBTS TRACKER
+// KHATA & DEBTS TRACKER (WITH CALCULATOR & SETTLEMENT)
 // ----------------------------------------------------
 function DebtsView({ debts, setData, money, notify }) {
   const [person, setPerson] = useState("");
@@ -2931,15 +3716,21 @@ function DebtsView({ debts, setData, money, notify }) {
   const [dueDate, setDueDate] = useState(today());
   const [notes, setNotes] = useState("");
   const [filter, setFilter] = useState("active");
+  const [showAddCalc, setShowAddCalc] = useState(false);
+  const [settlingDebt, setSettlingDebt] = useState(null);
 
   const addDebt = e => {
     e.preventDefault();
-    if (!person.trim() || Number(amount) <= 0) return;
+    if (!person.trim()) return alert("Please enter a person/contact name");
+    const evalRes = parseAndEvaluateAmount(amount);
+    if (!evalRes.valid || evalRes.result === null || evalRes.result <= 0) {
+      return alert(evalRes.error || "Please enter a valid amount.");
+    }
     const newDebt = {
       id: uid(),
       person: person.trim(),
       type,
-      amount: Number(amount),
+      amount: evalRes.result,
       dueDate,
       notes: notes.trim(),
       settled: false,
@@ -2952,44 +3743,56 @@ function DebtsView({ debts, setData, money, notify }) {
     notify(type === "lent" ? "Lent record added" : "Borrowing record added");
   };
 
-  const toggleSettle = id => {
+  const handleSettleRecord = (id, settledAmt, note) => {
     setData(d => ({
       ...d,
-      debts: d.debts.map(x => (x.id === id ? { ...x, settled: !x.settled } : x))
+      debts: (d.debts || []).map(x =>
+        x.id === id
+          ? {
+              ...x,
+              settled: true,
+              settledAt: today(),
+              settledAmount: settledAmt,
+              settleNote: note
+            }
+          : x
+      )
     }));
-    notify("Status updated");
+    notify("Khata record marked as settled!");
+  };
+
+  const toggleSettleQuick = id => {
+    setData(d => ({
+      ...d,
+      debts: (d.debts || []).map(x => (x.id === id ? { ...x, settled: !x.settled } : x))
+    }));
+    notify("Khata status updated");
   };
 
   const deleteDebt = id => {
-    if (confirm("Delete this record?")) {
-      setData(d => ({ ...d, debts: d.debts.filter(x => x.id !== id) }));
+    if (confirm("Delete this khata record?")) {
+      setData(d => ({ ...d, debts: (d.debts || []).filter(x => x.id !== id) }));
       notify("Record deleted");
     }
   };
 
-  const totalLent = debts.filter(d => d.type === "lent" && !d.settled).reduce((s, d) => s + Number(d.amount), 0);
-  const totalBorrowed = debts.filter(d => d.type === "borrowed" && !d.settled).reduce((s, d) => s + Number(d.amount), 0);
-  const netDebt = totalLent - totalBorrowed;
+  const totalLent = (debts || []).filter(d => d.type === "lent" && !d.settled).reduce((s, d) => s + Number(d.amount), 0);
+  const totalBorrowed = (debts || []).filter(d => d.type === "borrowed" && !d.settled).reduce((s, d) => s + Number(d.amount), 0);
 
-  const filteredDebts = debts.filter(d => {
+  const filteredDebts = (debts || []).filter(d => {
     if (filter === "active") return !d.settled;
     if (filter === "settled") return d.settled;
-    if (filter === "lent") return d.type === "lent";
-    if (filter === "borrowed") return d.type === "borrowed";
+    if (filter === "lent") return d.type === "lent" && !d.settled;
+    if (filter === "borrowed") return d.type === "borrowed" && !d.settled;
     return true;
   });
 
   return (
     <>
-      <div className="stats">
+      {/* 2 Clean Summary Cards (NO Net Khata) */}
+      <div className="grid2" style={{ marginBottom: "18px" }}>
         <Stat title="Total Lent (To Receive)" value={money(totalLent)} icon={Icons.ArrowDownLeft} kind="income" />
         <Stat title="Total Borrowed (To Pay)" value={money(totalBorrowed)} icon={Icons.ArrowUpRight} kind="expense" />
-        <Stat
-          title="Net Khata Position"
-          value={(netDebt >= 0 ? "+" : "") + money(netDebt)}
-          icon={Icons.Scale}
-          kind={netDebt >= 0 ? "save" : "expense"}
-        />
       </div>
 
       <Card>
@@ -3006,19 +3809,23 @@ function DebtsView({ debts, setData, money, notify }) {
             </select>
           </Field>
 
-          <Field label="Amount">
-            <input type="number" min="1" placeholder="0" value={amount} onChange={e => setAmount(e.target.value)} required />
-          </Field>
+          <div style={{ gridColumn: "1 / -1" }}>
+            <SmartAmountInput
+              value={amount}
+              onChange={setAmount}
+              type={type === "lent" ? "income" : "expense"}
+              label={type === "lent" ? "Lent Amount (To Receive)" : "Borrowed Amount (To Pay)"}
+              required
+            />
+          </div>
 
           <Field label="Due Date">
             <input type="date" value={dueDate} onChange={e => setDueDate(e.target.value)} />
           </Field>
 
-          <div style={{ gridColumn: "1 / -1" }}>
-            <Field label="Purpose / Note">
-              <input placeholder="e.g. Dinner bill, Trip share" value={notes} onChange={e => setNotes(e.target.value)} />
-            </Field>
-          </div>
+          <Field label="Purpose / Note">
+            <input placeholder="e.g. Dinner bill, Trip share" value={notes} onChange={e => setNotes(e.target.value)} />
+          </Field>
 
           <button className="primary" style={{ gridColumn: "1 / -1", padding: "12px" }} type="submit">
             + Save Khata Record
@@ -3054,25 +3861,105 @@ function DebtsView({ debts, setData, money, notify }) {
               </div>
               <h2 style={{ margin: "10px 0 4px", fontSize: "20px" }}>{money(d.amount)}</h2>
               <b style={{ fontSize: "14px", display: "block" }}>{d.person}</b>
-              <small style={{ color: "#7b857b", display: "block", marginTop: "4px" }}>
+              <small style={{ color: "var(--text-muted, #7b857b)", display: "block", marginTop: "4px" }}>
                 Due: {d.dueDate} {d.notes ? `• ${d.notes}` : ""}
               </small>
 
-              <div style={{ marginTop: "14px" }}>
-                <button
-                  className={d.settled ? "secondary" : "primary"}
-                  style={{ width: "100%", padding: "8px", fontSize: "12px" }}
-                  onClick={() => toggleSettle(d.id)}
-                >
-                  {d.settled ? "Mark as Pending" : "✓ Mark as Settled"}
-                </button>
+              <div style={{ marginTop: "14px", display: "flex", gap: "8px" }}>
+                {d.settled ? (
+                  <button
+                    className="secondary"
+                    style={{ width: "100%", padding: "8px", fontSize: "12px" }}
+                    onClick={() => toggleSettleQuick(d.id)}
+                  >
+                    Mark as Pending
+                  </button>
+                ) : (
+                  <button
+                    className="primary"
+                    style={{ width: "100%", padding: "8px", fontSize: "12px", display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" }}
+                    onClick={() => setSettlingDebt(d)}
+                  >
+                    <Icons.CheckCircle size={15} /> Settle / Pay
+                  </button>
+                )}
               </div>
             </Card>
           ))}
         </div>
         {!filteredDebts.length && <Empty text="No khata or debt records in this filter." />}
       </div>
+
+      {/* Settle Modal with Integrated Calculator */}
+      {settlingDebt && (
+        <SettleDebtModal
+          debt={settlingDebt}
+          money={money}
+          onSettle={handleSettleRecord}
+          onClose={() => setSettlingDebt(null)}
+        />
+      )}
     </>
+  );
+}
+
+function SettleDebtModal({ debt, money, onSettle, onClose }) {
+  const [settleAmount, setSettleAmount] = useState(String(debt.amount));
+  const [note, setNote] = useState("");
+
+  const handleSubmit = e => {
+    e.preventDefault();
+    const evalRes = parseAndEvaluateAmount(settleAmount);
+    if (!evalRes.valid || evalRes.result === null || evalRes.result <= 0) {
+      return alert(evalRes.error || "Please enter a valid settlement amount");
+    }
+    onSettle(debt.id, evalRes.result, note);
+    onClose();
+  };
+
+  return (
+    <Modal onClose={onClose} title="Settle Khata Record">
+      <form onSubmit={handleSubmit} className="form">
+        <div style={{ padding: "12px 14px", background: "var(--card-subtle, #f8faf8)", borderRadius: "12px", border: "1px solid var(--border, #e5ebe5)", marginBottom: "16px" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "4px" }}>
+            <span style={{ fontSize: "13px", color: "var(--text-muted, #7b857b)" }}>Contact:</span>
+            <b>{debt.person}</b>
+          </div>
+          <div style={{ display: "flex", justifyContent: "space-between" }}>
+            <span style={{ fontSize: "13px", color: "var(--text-muted, #7b857b)" }}>Record Type:</span>
+            <span className={`debt-badge ${debt.type}`} style={{ fontSize: "11px" }}>
+              {debt.type === "lent" ? "You Lent" : "You Borrowed"}
+            </span>
+          </div>
+        </div>
+
+        <SmartAmountInput
+          value={settleAmount}
+          onChange={setSettleAmount}
+          type={debt.type === "lent" ? "income" : "expense"}
+          label="Settlement Amount"
+          autoFocus
+          required
+        />
+
+        <Field label="Settlement Note (Optional)">
+          <input
+            placeholder="e.g. Paid via UPI, Cash settled"
+            value={note}
+            onChange={e => setNote(e.target.value)}
+          />
+        </Field>
+
+        <div style={{ display: "flex", gap: "10px", marginTop: "20px" }}>
+          <button type="button" className="secondary" style={{ flex: 1 }} onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="primary" style={{ flex: 1 }}>
+            ✓ Confirm Settlement
+          </button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 
@@ -3286,9 +4173,12 @@ function Recurring({ data, setData, notify, money, onLogPayment, categories = []
 
   const handleSubmit = e => {
     e.preventDefault();
-    const num = Number(amount);
+    const evalRes = parseAndEvaluateAmount(amount);
     if (!name.trim()) return alert("Please enter a name");
-    if (!num || num <= 0) return alert("Please enter a valid amount");
+    if (!evalRes.valid || evalRes.result === null || evalRes.result <= 0) {
+      return alert(evalRes.error || "Please enter a valid amount");
+    }
+    const num = evalRes.result;
 
     const newRecord = {
       id: uid(),
@@ -3464,28 +4354,23 @@ function Recurring({ data, setData, notify, money, onLogPayment, categories = []
         )}
 
         <form onSubmit={handleSubmit} style={{ marginTop: "16px", display: "flex", flexDirection: "column", gap: "14px" }}>
-          <div className="grid2">
-            <Field label={tab === "expense" ? "Subscription Name" : "Income Source Name"}>
-              <input
-                value={name}
-                onChange={e => setName(e.target.value)}
-                placeholder={tab === "expense" ? "e.g. Netflix, Spotify, Rent, Mobile Recharge" : "e.g. Monthly Salary, Freelance Retainer"}
-                required
-              />
-            </Field>
+          <Field label={tab === "expense" ? "Subscription Name" : "Income Source Name"}>
+            <input
+              value={name}
+              onChange={e => setName(e.target.value)}
+              placeholder={tab === "expense" ? "e.g. Netflix, Spotify, Rent, Mobile Recharge" : "e.g. Monthly Salary, Freelance Retainer"}
+              required
+            />
+          </Field>
 
-            <Field label="Amount">
-              <input
-                type="number"
-                min="1"
-                step="any"
-                value={amount}
-                onChange={e => setAmount(e.target.value)}
-                placeholder="e.g. 649"
-                required
-              />
-            </Field>
-          </div>
+          <SmartAmountInput
+            value={amount}
+            onChange={setAmount}
+            type={tab === "expense" ? "expense" : "income"}
+            label="Recurring Amount"
+            placeholder="e.g. 649"
+            required
+          />
 
           <div className="grid2">
             <Field label="Category">
@@ -3751,7 +4636,7 @@ function ResetConfirmationModal({ onConfirm, onExportBackupFirst, onClose }) {
 function Settings({ data, setData, exportJSON, exportCSV, onShowRestorePreview, onOpenResetModal, notify, onEditProfile }) {
   const fileInputRef = useRef(null);
 
-  const importFile = e => {
+  const importFile = async e => {
     const f = e.target.files?.[0];
     if (!f) return;
 
@@ -3761,44 +4646,45 @@ function Settings({ data, setData, exportJSON, exportCSV, onShowRestorePreview, 
       return;
     }
 
-    const r = new FileReader();
-    r.onload = () => {
-      try {
-        const parsed = JSON.parse(r.result);
-        const sanitized = validateAndSanitizeBackup(parsed);
-
-        // Compute new vs duplicate transactions
-        const existingSignatures = new Set((data.transactions || []).map(getTxSignature));
-        const existingIds = new Set((data.transactions || []).map(x => x.id));
-
-        let newTxCount = 0;
-        let dupTxCount = 0;
-        for (const t of sanitized.transactions) {
-          const sig = getTxSignature(t);
-          if (existingIds.has(t.id) || existingSignatures.has(sig)) {
-            dupTxCount++;
-          } else {
-            newTxCount++;
-          }
-        }
-
-        const candidate = {
-          sanitized,
-          newTxCount,
-          dupTxCount
-        };
-
-        onShowRestorePreview(candidate);
-      } catch (err) {
-        notify("Invalid or corrupted backup file. Existing data was not modified.");
+    try {
+      const text = await readTextFile(f);
+      if (!text || !text.trim()) {
+        notify("The selected backup file is empty.");
+        if (fileInputRef.current) fileInputRef.current.value = "";
+        return;
       }
+
+      const parsed = JSON.parse(text);
+      const sanitized = validateAndSanitizeBackup(parsed);
+
+      // Compute new vs duplicate transactions
+      const existingSignatures = new Set((data.transactions || []).map(getTxSignature));
+      const existingIds = new Set((data.transactions || []).map(x => x.id));
+
+      let newTxCount = 0;
+      let dupTxCount = 0;
+      for (const t of sanitized.transactions) {
+        const sig = getTxSignature(t);
+        if (existingIds.has(t.id) || existingSignatures.has(sig)) {
+          dupTxCount++;
+        } else {
+          newTxCount++;
+        }
+      }
+
+      const candidate = {
+        sanitized,
+        newTxCount,
+        dupTxCount
+      };
+
+      onShowRestorePreview(candidate);
+    } catch (err) {
+      console.error("Backup parse error:", err);
+      notify("Invalid or corrupted backup file. Existing data was not modified.");
+    } finally {
       if (fileInputRef.current) fileInputRef.current.value = "";
-    };
-    r.onerror = () => {
-      notify("Failed to read backup file.");
-      if (fileInputRef.current) fileInputRef.current.value = "";
-    };
-    r.readAsText(f);
+    }
   };
 
   const userName = data.user?.name || "Maan Patel";
@@ -3861,14 +4747,28 @@ function Settings({ data, setData, exportJSON, exportCSV, onShowRestorePreview, 
       <Card>
         <h3>Backup & Restore</h3>
         <div className="settingbuttons">
-          <button onClick={exportJSON}>
+          <button type="button" onClick={exportJSON}>
             <Icons.Download size={16} /> Export Backup
           </button>
-          <label className="button">
+          <button
+            type="button"
+            onClick={() => {
+              if (fileInputRef.current) {
+                fileInputRef.current.value = "";
+                fileInputRef.current.click();
+              }
+            }}
+          >
             <Icons.Upload size={16} /> Import Backup
-            <input ref={fileInputRef} type="file" accept=".json,application/json,text/plain,*/*" onChange={importFile} />
-          </label>
-          <button onClick={exportCSV}>
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            className="file-hidden-input"
+            accept=".json,application/json,text/plain,*/*"
+            onChange={importFile}
+          />
+          <button type="button" onClick={exportCSV}>
             <Icons.FileSpreadsheet size={16} /> Export CSV
           </button>
         </div>
