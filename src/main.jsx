@@ -20,9 +20,31 @@ import { StatusBar, Style } from "@capacitor/status-bar";
 import { Share } from "@capacitor/share";
 import { Filesystem, Directory, Encoding } from "@capacitor/filesystem";
 import jsPDF from "jspdf";
-import autoTable from "jspdf-autotable";
+import autoTable, { applyPlugin } from "jspdf-autotable";
+import {
+  savePDFFile,
+  sharePDFFile,
+  openPDFFile,
+  exportAndSaveFile,
+  readTextFile,
+  createPDFBlobFromBase64,
+  downloadWebBlob
+} from "./services/fileService";
 import { evaluateSafeExpression, parseAndEvaluateAmount, hasMathOperators, handleKeypadInput } from "./services/calcService";
+import { authService } from "./services/authService";
+import { updateService } from "./services/updateService";
+import AuthSection from "./components/AuthSection";
+import { UpdateSection, UpdateModal } from "./components/UpdateSection";
 import "./styles.css";
+
+// Register autoTable plugin on jsPDF instance/prototype
+try {
+  if (typeof applyPlugin === "function") {
+    applyPlugin(jsPDF);
+  }
+} catch (e) {
+  console.warn("jsPDF applyPlugin registration warning:", e);
+}
 
 const APP_NAME = "Kharcha Book";
 const APP_VERSION = "2.0.0";
@@ -71,21 +93,24 @@ const today = () => new Date().toISOString().slice(0, 10);
 function formatCurrency(n, currencyCode = "INR") {
   const cur = CURRENCIES.find(c => c.code === currencyCode) || CURRENCIES[0];
   const val = Number(n) || 0;
+  const hasDecimals = val % 1 !== 0;
   try {
     return new Intl.NumberFormat(cur.locale, {
       style: "currency",
       currency: cur.code,
-      maximumFractionDigits: cur.code === "JPY" ? 0 : 0
+      minimumFractionDigits: hasDecimals ? 2 : 0,
+      maximumFractionDigits: 2
     }).format(val);
   } catch {
-    return `${cur.symbol} ${val.toLocaleString()}`;
+    return `${cur.symbol} ${val.toLocaleString(undefined, { minimumFractionDigits: hasDecimals ? 2 : 0, maximumFractionDigits: 2 })}`;
   }
 }
 
 function pdfMoney(n, currencyCode = "INR") {
   const cur = CURRENCIES.find(c => c.code === currencyCode) || CURRENCIES[0];
   const val = Number(n) || 0;
-  return `${cur.pdfSymbol} ${val.toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
+  const hasDecimals = val % 1 !== 0;
+  return `${cur.pdfSymbol} ${val.toLocaleString("en-IN", { minimumFractionDigits: hasDecimals ? 2 : 0, maximumFractionDigits: 2 })}`;
 }
 
 function getInitials(name) {
@@ -97,30 +122,36 @@ function getInitials(name) {
 
 function getMonthYearLabel(monthStr) {
   try {
-    const [y, m] = monthStr.split("-");
+    const [y, m] = (monthStr || "").split("-");
     const date = new Date(Number(y), Number(m) - 1, 1);
     return date.toLocaleDateString("en-US", { month: "long", year: "numeric" });
   } catch {
-    return monthStr;
+    return monthStr || "";
   }
 }
 
 function getPDFFilename(monthStr) {
   try {
-    const [y, m] = monthStr.split("-");
+    const [y, m] = (monthStr || "").split("-");
     const date = new Date(Number(y), Number(m) - 1, 1);
     const monthName = date.toLocaleDateString("en-US", { month: "long" });
     return `Kharcha-Book-${monthName}-${y}-Report.pdf`;
   } catch {
-    return `Kharcha-Book-Report-${monthStr}.pdf`;
+    return `Kharcha-Book-Report-${monthStr || "all"}.pdf`;
   }
 }
 
 function applyAutoTable(doc, options) {
-  if (typeof autoTable === "function") {
-    autoTable(doc, options);
-  } else if (typeof doc.autoTable === "function") {
-    doc.autoTable(options);
+  try {
+    if (typeof doc.autoTable === "function") {
+      doc.autoTable(options);
+    } else if (typeof autoTable === "function") {
+      autoTable(doc, options);
+    } else if (autoTable && typeof autoTable.default === "function") {
+      autoTable.default(doc, options);
+    }
+  } catch (err) {
+    console.error("applyAutoTable error:", err);
   }
 }
 
@@ -812,8 +843,28 @@ function App() {
   const [showAddQuickModal, setShowAddQuickModal] = useState(false);
   const [restoreCandidate, setRestoreCandidate] = useState(null);
   const [showResetModal, setShowResetModal] = useState(false);
-  const [showQuickCalcModal, setShowQuickCalcModal] = useState(false);
-  const [calcPrefillAmount, setCalcPrefillAmount] = useState(null);
+  const [authUser, setAuthUser] = useState(null);
+  const [authRecoveryMode, setAuthRecoveryMode] = useState(false);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [updateState, setUpdateState] = useState(() => {
+    const cached = updateService.getCachedState();
+    return {
+      configured: updateService.isConfigured(),
+      isNative: updateService.isNativeAndroid(),
+      installed: { packageName: "com.vault.expense", versionCode: 2, versionName: APP_VERSION },
+      lastCheckedAt: cached?.lastCheckedAt || null,
+      manifest: cached?.manifest || null,
+      updateAvailable: false,
+      mandatory: false,
+      checking: false,
+      downloading: false,
+      progress: null,
+      verifiedApk: null,
+      needsPermission: false,
+      statusMessage: "",
+      error: ""
+    };
+  });
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [month, setMonth] = useState(today().slice(0, 7));
@@ -843,6 +894,8 @@ function App() {
       const listener = CapApp.addListener("backButton", () => {
         if (drawerOpen) {
           setDrawerOpen(false);
+        } else if (showUpdateModal) {
+          setShowUpdateModal(false);
         } else if (restoreCandidate) {
           setRestoreCandidate(null);
         } else if (showResetModal) {
@@ -857,8 +910,6 @@ function App() {
           setShowAddQuickModal(false);
         } else if (showEditProfile) {
           setShowEditProfile(false);
-        } else if (showQuickCalcModal) {
-          setShowQuickCalcModal(false);
         } else if (page !== "dashboard") {
           setPage("dashboard");
         } else {
@@ -869,7 +920,162 @@ function App() {
         listener.then(h => h.remove()).catch(() => {});
       };
     }
-  }, [page, editing, selectedReceipt, drawerOpen, showMoreMenu, showAddQuickModal, showEditProfile, restoreCandidate, showResetModal, showQuickCalcModal]);
+  }, [page, editing, selectedReceipt, drawerOpen, showMoreMenu, showAddQuickModal, showEditProfile, restoreCandidate, showResetModal, showUpdateModal]);
+
+  // Optional Supabase Authentication session listener (isolated from local financial data)
+  useEffect(() => {
+    let active = true;
+    authService.getSession().then(({ user }) => {
+      if (active) setAuthUser(user || null);
+    });
+    const unsubscribe = authService.subscribe(({ event, user }) => {
+      if (!active) return;
+      setAuthUser(user || null);
+      if (event === "PASSWORD_RECOVERY") {
+        setAuthRecoveryMode(true);
+        setPage("settings");
+      }
+    });
+
+    let appUrlListener = null;
+    if (Capacitor.isNativePlatform()) {
+      appUrlListener = CapApp.addListener("appUrlOpen", async ({ url }) => {
+        const res = await authService.handleOAuthCallback(url);
+        if (!active || !res?.handled) return;
+        if (res.success) {
+          if (res.user) setAuthUser(res.user);
+          if (res.isRecovery) {
+            setAuthRecoveryMode(true);
+            setPage("settings");
+          }
+          notify(res.message || "Signed in!");
+        } else if (res.error) {
+          notify(res.error);
+        }
+      });
+    }
+
+    return () => {
+      active = false;
+      unsubscribe();
+      if (appUrlListener) {
+        appUrlListener.then(h => h.remove()).catch(() => {});
+      }
+    };
+  }, []);
+
+  // Centralized APK update check handler
+  const runUpdateCheck = async ({ force = false, autoOpen = false } = {}) => {
+    setUpdateState(s => ({ ...s, checking: true, error: "" }));
+    const res = await updateService.checkForUpdates({
+      force,
+      fallbackVersionName: APP_VERSION,
+      fallbackVersionCode: 2
+    });
+    setUpdateState(s => ({
+      ...s,
+      configured: res.configured,
+      installed: res.installed || s.installed,
+      lastCheckedAt: res.lastCheckedAt ?? s.lastCheckedAt,
+      manifest: res.manifest ?? s.manifest,
+      updateAvailable: Boolean(res.updateAvailable),
+      mandatory: Boolean(res.mandatory),
+      checking: false,
+      statusMessage: res.message || "",
+      error: res.error || ""
+    }));
+    if (res.updateAvailable && autoOpen) {
+      setShowUpdateModal(true);
+    }
+    return res;
+  };
+
+  const handleDownloadUpdate = async () => {
+    if (!updateState.manifest) return;
+    setUpdateState(s => ({
+      ...s,
+      downloading: true,
+      error: "",
+      verifiedApk: null,
+      needsPermission: false,
+      progress: { downloadedBytes: 0, totalBytes: 0, percent: 0 }
+    }));
+    try {
+      const verified = await updateService.downloadAndVerifyApk(updateState.manifest);
+      setUpdateState(s => ({
+        ...s,
+        downloading: false,
+        verifiedApk: verified,
+        progress: { downloadedBytes: verified.sizeBytes, totalBytes: verified.sizeBytes, percent: 100 },
+        statusMessage: "APK verified and ready to install."
+      }));
+      notify("Update verified! Tap Install Update to approve.");
+    } catch (err) {
+      setUpdateState(s => ({
+        ...s,
+        downloading: false,
+        verifiedApk: null,
+        progress: null,
+        error: err?.message || "Update download failed."
+      }));
+    }
+  };
+
+  const handleCancelUpdateDownload = async () => {
+    await updateService.cancelDownload();
+    setUpdateState(s => ({
+      ...s,
+      downloading: false,
+      progress: null,
+      statusMessage: "Download canceled."
+    }));
+  };
+
+  const handleInstallVerifiedApk = async () => {
+    const relPath = updateState.verifiedApk?.cacheRelativePath;
+    if (!relPath) return;
+    try {
+      const res = await updateService.installVerifiedApk(relPath);
+      if (res?.needsPermission) {
+        setUpdateState(s => ({ ...s, needsPermission: true }));
+        notify("Please allow 'Install unknown apps' for Kharcha Book.");
+      } else if (res?.launched) {
+        setUpdateState(s => ({ ...s, needsPermission: false }));
+      }
+    } catch (err) {
+      setUpdateState(s => ({ ...s, error: err?.message || "Unable to launch installer." }));
+    }
+  };
+
+  const handleOpenUnknownSources = async () => {
+    try {
+      await updateService.openUnknownSourcesSettings();
+      setUpdateState(s => ({ ...s, needsPermission: false }));
+    } catch (err) {
+      setUpdateState(s => ({ ...s, error: err?.message || "Unable to open install settings." }));
+    }
+  };
+
+  // Automatic throttled update check on startup and when returning online
+  useEffect(() => {
+    let cleanupProgress = () => {};
+    updateService.addDownloadProgressListener(p => {
+      setUpdateState(s => ({ ...s, progress: p }));
+    }).then(fn => {
+      cleanupProgress = fn;
+    });
+
+    runUpdateCheck({ force: false, autoOpen: true });
+
+    const onOnline = () => {
+      runUpdateCheck({ force: false, autoOpen: true });
+    };
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      cleanupProgress();
+    };
+  }, []);
 
   // Close drawer on Escape key (Web / Desktop)
   useEffect(() => {
@@ -895,7 +1101,6 @@ function App() {
     switch (p) {
       case "dashboard": return "Dashboard";
       case "transactions": return "Transactions";
-      case "calculator": return "Financial Calculator";
       case "addExpense": return "Add Expense";
       case "addIncome": return "Add Income";
       case "reports": return "Reports & Statements";
@@ -1146,18 +1351,34 @@ function App() {
       const filename = `Kharcha-Book-Backup-${today()}.json`;
       const jsonString = JSON.stringify(backupData, null, 2);
 
-      await exportAndSaveFile({
+      const result = await exportAndSaveFile({
         filename,
         textData: jsonString,
         mimeType: "application/json",
         dialogTitle: "Save / Share Kharcha Book Backup"
       });
 
+      if (result?.canceled && !result?.savedToDocuments) {
+        return;
+      }
+      if (!result?.success) {
+        notify(result?.error || "Unable to export backup. Please try again.");
+        return;
+      }
+
       setData(d => ({
         ...d,
         settings: { ...d.settings, lastBackup: today() }
       }));
-      notify("✓ Backup exported and saved successfully!");
+      if (result.platform === "android") {
+        notify(
+          result.savedToDocuments
+            ? `✓ Backup saved to Documents/${result.savedFilename || filename}`
+            : "✓ Backup ready to save or share!"
+        );
+      } else {
+        notify("✓ Backup exported and saved successfully!");
+      }
     } catch (err) {
       console.error("Backup export error:", err);
       notify("Unable to export backup. Please try again.");
@@ -1186,14 +1407,30 @@ function App() {
       const csvContent = "\uFEFF" + csvBody;
       const filename = `Kharcha-Book-Transactions-${today().slice(0, 7)}.csv`;
 
-      await exportAndSaveFile({
+      const result = await exportAndSaveFile({
         filename,
         textData: csvContent,
         mimeType: "text/csv;charset=utf-8;",
         dialogTitle: "Save / Share Transactions CSV"
       });
 
-      notify("✓ CSV exported and saved successfully!");
+      if (result?.canceled && !result?.savedToDocuments) {
+        return;
+      }
+      if (!result?.success) {
+        notify(result?.error || "Unable to export CSV. Please try again.");
+        return;
+      }
+
+      if (result.platform === "android") {
+        notify(
+          result.savedToDocuments
+            ? `✓ CSV saved to Documents/${result.savedFilename || filename}`
+            : "✓ CSV ready to save or share!"
+        );
+      } else {
+        notify("✓ CSV exported and saved successfully!");
+      }
     } catch (err) {
       console.error("CSV export error:", err);
       notify("Unable to export CSV. Please try again.");
@@ -1215,15 +1452,12 @@ function App() {
       title: "Overview",
       items: [
         ["dashboard", "Dashboard", Icons.LayoutDashboard],
-        ["transactions", "Transactions", Icons.Receipt],
-        ["analytics", "Analytics", Icons.BarChart3],
-        ["reports", "Reports & PDF", Icons.FileText]
+        ["analytics", "Analytics", Icons.BarChart3]
       ]
     },
     {
       title: "Tools & Planning",
       items: [
-        ["calculator", "Calculator", Icons.Calculator],
         ["budgets", "Monthly Budgets", Icons.Target],
         ["debts", "Khata / Debts", Icons.Handshake],
         ["recurring", "Subscriptions", Icons.RefreshCw],
@@ -1355,15 +1589,6 @@ function App() {
             </span>
           </div>
           <div className="header-actions">
-            <button
-              type="button"
-              className="header-calc-btn"
-              onClick={() => setShowQuickCalcModal(true)}
-              title="Open Quick Calculator"
-            >
-              <Icons.Calculator size={16} />
-              <span>Calc</span>
-            </button>
             <span className="offline">● Offline</span>
           </div>
         </header>
@@ -1421,38 +1646,13 @@ function App() {
             />
           )}
 
-          {page === "calculator" && (
-            <CalculatorView
-              currencySymbol={CURRENCIES.find(c => c.code === cur)?.symbol || "₹"}
-              money={money}
-              onUseAsExpense={val => {
-                setCalcPrefillAmount(val);
-                setPage("addExpense");
-              }}
-              onUseAsIncome={val => {
-                setCalcPrefillAmount(val);
-                setPage("addIncome");
-              }}
-              notify={notify}
-            />
-          )}
-
           {(page === "addExpense" || page === "addIncome") && (
             <TransactionForm
               type={page === "addExpense" ? "expense" : "income"}
+              onTypeChange={t => setPage(t === "expense" ? "addExpense" : "addIncome")}
               onSave={addTx}
               categories={data.categories || []}
-              initial={
-                calcPrefillAmount
-                  ? {
-                      amount: String(calcPrefillAmount),
-                      date: today(),
-                      time: new Date().toTimeString().slice(0, 5),
-                      method: "UPI",
-                      category: page === "addExpense" ? "Food" : "Salary"
-                    }
-                  : null
-              }
+              initial={null}
               currencySymbol={CURRENCIES.find(c => c.code === cur)?.symbol || "₹"}
             />
           )}
@@ -1510,6 +1710,21 @@ function App() {
               onOpenResetModal={() => setShowResetModal(true)}
               notify={notify}
               onEditProfile={() => setShowEditProfile(true)}
+              authUser={authUser}
+              authRecoveryMode={authRecoveryMode}
+              onClearAuthRecovery={() => setAuthRecoveryMode(false)}
+              updateState={updateState}
+              onCheckUpdates={async () => {
+                const res = await runUpdateCheck({ force: true, autoOpen: false });
+                if (res?.updateAvailable) notify(`Update v${res.manifest.version_name} available!`);
+                else if (res?.error) notify(res.error);
+                else if (res?.message) notify(res.message);
+              }}
+              onOpenUpdateModal={() => setShowUpdateModal(true)}
+              onDownloadUpdate={handleDownloadUpdate}
+              onCancelUpdateDownload={handleCancelUpdateDownload}
+              onInstallUpdate={handleInstallVerifiedApk}
+              onOpenUnknownSources={handleOpenUnknownSources}
             />
           )}
         </section>
@@ -1559,7 +1774,7 @@ function App() {
             </button>
             <button
               className="secondary"
-              style={{ minHeight: "60px", fontSize: "16px", display: "flex", flexDirection: "column", gap: "4px", background: "#e5f7f0", color: "#087f5b" }}
+              style={{ minHeight: "60px", fontSize: "16px", display: "flex", flexDirection: "column", gap: "4px", background: "var(--brand-bg, #e5f7f0)", color: "var(--brand, #087f5b)" }}
               onClick={() => {
                 setShowAddQuickModal(false);
                 setPage("addIncome");
@@ -1700,17 +1915,15 @@ function App() {
         />
       )}
 
-      {/* Quick Calculator Modal */}
-      {showQuickCalcModal && (
-        <CalculatorModal
-          onClose={() => setShowQuickCalcModal(false)}
-          currencySymbol={CURRENCIES.find(c => c.code === cur)?.symbol || "₹"}
-          onUseAmount={val => {
-            setCalcPrefillAmount(val);
-            setShowQuickCalcModal(false);
-            setPage("addExpense");
-          }}
-          notify={notify}
+      {/* Centralized APK Update Notification Modal */}
+      {showUpdateModal && updateState.updateAvailable && (
+        <UpdateModal
+          updateState={updateState}
+          onDownload={handleDownloadUpdate}
+          onCancelDownload={handleCancelUpdateDownload}
+          onInstall={handleInstallVerifiedApk}
+          onOpenUnknownSources={handleOpenUnknownSources}
+          onClose={() => setShowUpdateModal(false)}
         />
       )}
 
@@ -1724,7 +1937,6 @@ function getPageTitle(p) {
   const titles = {
     dashboard: "Dashboard",
     transactions: "Transactions",
-    calculator: "Financial Calculator",
     addExpense: "Add Expense",
     addIncome: "Add Income",
     reports: "Financial Reports",
@@ -2185,129 +2397,33 @@ function Transactions({ items, query, setQuery, filter, setFilter, categories, e
 
 // ----------------------------------------------------
 // ----------------------------------------------------
-// MODERN CIRCULAR KEYPAD (MATCHING SCREENSHOT)
 // ----------------------------------------------------
-function ModernCircularKeypad({ onKeyPress, onCalculate, onClear, onBackspace, className = "" }) {
-  return (
-    <div className={`modern-circular-keypad ${className}`}>
-      {/* Row 1 */}
-      <button type="button" className="calc-circle-btn btn-coral" onClick={onClear} aria-label="Clear">
-        C
-      </button>
-      <button type="button" className="calc-circle-btn btn-coral" onClick={onBackspace} aria-label="Backspace">
-        <svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z" />
-          <line x1="18" y1="9" x2="12" y2="15" />
-          <line x1="12" y1="9" x2="18" y2="15" />
-        </svg>
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("%")} aria-label="Percent">
-        %
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("÷")} aria-label="Divide">
-        ÷
-      </button>
-
-      {/* Row 2 */}
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("7")}>
-        7
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("8")}>
-        8
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("9")}>
-        9
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("×")} aria-label="Multiply">
-        ×
-      </button>
-
-      {/* Row 3 */}
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("4")}>
-        4
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("5")}>
-        5
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("6")}>
-        6
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("−")} aria-label="Minus">
-        −
-      </button>
-
-      {/* Row 4 */}
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("1")}>
-        1
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("2")}>
-        2
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("3")}>
-        3
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("+")} aria-label="Plus">
-        +
-      </button>
-
-      {/* Row 5 */}
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("()")} aria-label="Parentheses">
-        ( )
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress("0")}>
-        0
-      </button>
-      <button type="button" className="calc-circle-btn btn-dark" onClick={() => onKeyPress(".")} aria-label="Decimal">
-        .
-      </button>
-      <button type="button" className="calc-circle-btn btn-equals" onClick={onCalculate} aria-label="Equals">
-        =
-      </button>
-    </div>
-  );
-}
-
+// TRANSACTION CALCULATOR BOTTOM SHEET (MATCHING SCREENSHOT)
 // ----------------------------------------------------
-// DEDICATED FINANCIAL CALCULATOR VIEW
-// ----------------------------------------------------
-function CalculatorView({ currencySymbol = "₹", money, onUseAsExpense, onUseAsIncome, notify }) {
-  const [expr, setExpr] = useState("");
-  const [history, setHistory] = useState(() => {
-    try {
-      const saved = localStorage.getItem("kharcha-calc-history");
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
+function AmountKeypadSheet({
+  isOpen,
+  onClose,
+  initialValue = "",
+  onApply,
+  currencySymbol = "₹"
+}) {
+  const [expr, setExpr] = useState(initialValue !== undefined && initialValue !== null ? String(initialValue) : "");
+
+  useEffect(() => {
+    if (isOpen) {
+      setExpr(initialValue !== undefined && initialValue !== null ? String(initialValue) : "");
     }
-  });
-  const [showHistory, setShowHistory] = useState(false);
+  }, [isOpen, initialValue]);
 
   const evalState = useMemo(() => {
     return parseAndEvaluateAmount(expr);
   }, [expr]);
 
-  const saveToHistory = (expression, result) => {
-    if (!expression || result === null || isNaN(result)) return;
-    const item = {
-      id: Date.now().toString(36),
-      expr: expression,
-      result: result,
-      time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-    };
-    const next = [item, ...history.slice(0, 29)];
-    setHistory(next);
-    try {
-      localStorage.setItem("kharcha-calc-history", JSON.stringify(next));
-    } catch {}
-  };
+  if (!isOpen) return null;
 
   const handleKeyPress = key => {
     const next = handleKeypadInput(expr, key);
     setExpr(next);
-  };
-
-  const handleClear = () => {
-    setExpr("");
   };
 
   const handleBackspace = () => {
@@ -2316,223 +2432,102 @@ function CalculatorView({ currencySymbol = "₹", money, onUseAsExpense, onUseAs
   };
 
   const handleCalculate = () => {
-    if (!expr) return;
-    if (evalState.valid && evalState.result !== null) {
-      saveToHistory(expr, evalState.result);
-      setExpr(String(evalState.result));
-    }
-  };
-
-  const handleCopy = () => {
-    const valToCopy = evalState.valid && evalState.result !== null ? String(evalState.result) : expr;
-    if (!valToCopy) return;
-    navigator.clipboard.writeText(valToCopy).then(() => {
-      notify?.("✓ Result copied to clipboard!");
-    }).catch(() => {
-      notify?.(`Result: ${valToCopy}`);
-    });
-  };
-
-  const currentDisplayResult = useMemo(() => {
-    if (evalState.error) return "Error";
-    if (evalState.valid && evalState.result !== null) {
-      return evalState.result.toLocaleString("en-IN", { maximumFractionDigits: 4 });
-    }
-    return expr || "0";
-  }, [evalState, expr]);
-
-  return (
-    <div className="calc-view-container">
-      <div className="calc-app-card">
-        {/* Screen */}
-        <div className="calc-screen-wrapper">
-          <div className="calc-screen-topbar">
-            <span className="calc-mode-pill">CALCULATOR</span>
-            <button
-              type="button"
-              className="calc-history-btn"
-              onClick={() => setShowHistory(!showHistory)}
-            >
-              <Icons.History size={14} />
-              <span>{showHistory ? "Keypad" : `History (${history.length})`}</span>
-            </button>
-          </div>
-
-          <div className="calc-expression-row">
-            {expr || " "}
-          </div>
-
-          <div className={`calc-result-row ${evalState.error ? "has-error" : ""}`}>
-            {evalState.error ? evalState.error : (
-              <span>{expr ? `= ${currentDisplayResult}` : "0"}</span>
-            )}
-          </div>
-        </div>
-
-        {/* Quick Actions (Copy, Expense, Income) */}
-        <div className="calc-quick-actions">
-          <button type="button" className="calc-action-chip" onClick={handleCopy} title="Copy result">
-            <Icons.Copy size={13} /> Copy
-          </button>
-          <button
-            type="button"
-            className="calc-action-chip expense"
-            onClick={() => onUseAsExpense?.(evalState.result || Number(expr) || 0)}
-            title="Create expense with this amount"
-          >
-            <Icons.ArrowDownRight size={13} /> Expense
-          </button>
-          <button
-            type="button"
-            className="calc-action-chip income"
-            onClick={() => onUseAsIncome?.(evalState.result || Number(expr) || 0)}
-            title="Create income with this amount"
-          >
-            <Icons.ArrowUpRight size={13} /> Income
-          </button>
-        </div>
-
-        {/* History Tape vs Circular Keypad */}
-        {showHistory ? (
-          <div className="calc-history-panel">
-            <div className="calc-history-panel-head">
-              <h4>Recent Calculations</h4>
-              {history.length > 0 && (
-                <button
-                  type="button"
-                  className="textbtn"
-                  style={{ color: "#ea7070", fontSize: "11.5px" }}
-                  onClick={() => {
-                    setHistory([]);
-                    localStorage.removeItem("kharcha-calc-history");
-                  }}
-                >
-                  Clear History
-                </button>
-              )}
-            </div>
-            {history.length === 0 ? (
-              <div style={{ textAlign: "center", color: "#6b7280", padding: "20px 0", fontSize: "13px" }}>
-                No calculations in history yet.
-              </div>
-            ) : (
-              history.map(item => (
-                <div
-                  key={item.id}
-                  className="calc-history-item"
-                  onClick={() => {
-                    setExpr(String(item.result));
-                    setShowHistory(false);
-                  }}
-                >
-                  <div className="calc-history-item-left">
-                    <span className="calc-history-item-expr">{item.expr}</span>
-                    <span className="calc-history-item-res">= {currencySymbol} {Number(item.result).toLocaleString("en-IN")}</span>
-                  </div>
-                  <span className="calc-history-item-time">{item.time}</span>
-                </div>
-              ))
-            )}
-          </div>
-        ) : (
-          <ModernCircularKeypad
-            onKeyPress={handleKeyPress}
-            onCalculate={handleCalculate}
-            onClear={handleClear}
-            onBackspace={handleBackspace}
-          />
-        )}
-      </div>
-    </div>
-  );
-}
-
-// ----------------------------------------------------
-// QUICK POPUP CALCULATOR MODAL
-// ----------------------------------------------------
-function CalculatorModal({ onClose, currencySymbol = "₹", onUseAmount, notify }) {
-  const [expr, setExpr] = useState("");
-  const evalState = useMemo(() => parseAndEvaluateAmount(expr), [expr]);
-
-  const handleKeyPress = key => {
-    const next = handleKeypadInput(expr, key);
-    setExpr(next);
-  };
-
-  const handleClear = () => setExpr("");
-  const handleBackspace = () => setExpr(handleKeypadInput(expr, "⌫"));
-  const handleCalculate = () => {
     if (evalState.valid && evalState.result !== null) {
       setExpr(String(evalState.result));
     }
   };
 
-  const handleUse = () => {
-    const res = evalState.valid && evalState.result !== null ? evalState.result : Number(expr) || 0;
-    if (onUseAmount) {
-      onUseAmount(res);
+  const handleConfirm = () => {
+    let finalVal = expr;
+    if (evalState.valid && evalState.result !== null) {
+      finalVal = String(evalState.result);
     }
+    onApply(finalVal);
     onClose();
   };
 
-  const currentDisplayResult = useMemo(() => {
-    if (evalState.error) return "Error";
+  const handleClose = () => {
+    let finalVal = expr;
     if (evalState.valid && evalState.result !== null) {
-      return evalState.result.toLocaleString("en-IN", { maximumFractionDigits: 4 });
+      finalVal = String(evalState.result);
     }
-    return expr || "0";
-  }, [evalState, expr]);
+    onApply(finalVal);
+    onClose();
+  };
 
   return (
-    <div className="calc-modal-overlay" onClick={onClose}>
-      <div className="calc-modal-body" onClick={e => e.stopPropagation()}>
-        <div className="calc-app-card">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" }}>
-            <span style={{ fontSize: "13px", fontWeight: 700, color: "#2d7768", letterSpacing: "0.5px" }}>
-              🧮 QUICK CALCULATOR
-            </span>
-            <button
-              onClick={onClose}
-              style={{ background: "transparent", border: "none", color: "#8e95a5", cursor: "pointer" }}
-            >
-              <Icons.X size={20} />
-            </button>
-          </div>
-
-          <div className="calc-screen-wrapper">
-            <div className="calc-expression-row">{expr || " "}</div>
-            <div className={`calc-result-row ${evalState.error ? "has-error" : ""}`}>
-              {evalState.error ? evalState.error : (
-                <span>{expr ? `= ${currentDisplayResult}` : "0"}</span>
-              )}
-            </div>
-          </div>
-
-          <div className="calc-quick-actions">
-            {onUseAmount && (
-              <button type="button" className="calc-action-chip income" onClick={handleUse}>
-                <Icons.Check size={13} /> Use {currencySymbol} {evalState.result || 0}
-              </button>
+    <div className="amount-calc-sheet-backdrop" onClick={handleClose}>
+      <div className="amount-calc-sheet-card" onClick={e => e.stopPropagation()}>
+        {/* Dark Header Bar with Title and Close button */}
+        <div className="amount-calc-sheet-header">
+          <div className="amount-calc-sheet-title">
+            <span>Amount</span>
+            {evalState.isExpression && evalState.valid && evalState.result !== null && (
+              <span className="amount-calc-sheet-expr">
+                = {currencySymbol} {evalState.result.toLocaleString("en-IN")}
+              </span>
             )}
-            <button
-              type="button"
-              className="calc-action-chip"
-              onClick={() => {
-                const val = evalState.valid && evalState.result !== null ? String(evalState.result) : expr;
-                navigator.clipboard.writeText(val);
-                notify?.("✓ Copied to clipboard");
-              }}
-            >
-              <Icons.Copy size={13} /> Copy
-            </button>
+            {evalState.error && (
+              <span style={{ fontSize: "12px", color: "#f87171" }}>
+                ({evalState.error})
+              </span>
+            )}
           </div>
+          <button
+            type="button"
+            className="amount-calc-sheet-close"
+            onClick={handleClose}
+            aria-label="Close"
+            title="Close"
+          >
+            <Icons.X size={20} />
+          </button>
+        </div>
 
-          <ModernCircularKeypad
-            onKeyPress={handleKeyPress}
-            onCalculate={handleCalculate}
-            onClear={handleClear}
-            onBackspace={handleBackspace}
-          />
+        {/* Live Calculation Display Row */}
+        <div className="amount-calc-display-row">
+          <span className="amount-calc-display-val">
+            {expr || "0"}
+          </span>
+        </div>
+
+        {/* 4x5 Keypad Grid (Matching Screenshot) */}
+        <div className="amount-calc-sheet-body">
+          <div className="amount-calc-grid">
+            {/* Row 1: Operators (+, -, ×, ÷) */}
+            <button type="button" className="amount-calc-key op" onClick={() => handleKeyPress("+")}>+</button>
+            <button type="button" className="amount-calc-key op" onClick={() => handleKeyPress("-")}>-</button>
+            <button type="button" className="amount-calc-key op" onClick={() => handleKeyPress("×")}>×</button>
+            <button type="button" className="amount-calc-key op" onClick={() => handleKeyPress("÷")}>÷</button>
+
+            {/* Row 2: 1, 2, 3, = */}
+            <button type="button" className="amount-calc-key" onClick={() => handleKeyPress("1")}>1</button>
+            <button type="button" className="amount-calc-key" onClick={() => handleKeyPress("2")}>2</button>
+            <button type="button" className="amount-calc-key" onClick={() => handleKeyPress("3")}>3</button>
+            <button type="button" className="amount-calc-key op" onClick={handleCalculate}>=</button>
+
+            {/* Row 3: 4, 5, 6, . */}
+            <button type="button" className="amount-calc-key" onClick={() => handleKeyPress("4")}>4</button>
+            <button type="button" className="amount-calc-key" onClick={() => handleKeyPress("5")}>5</button>
+            <button type="button" className="amount-calc-key" onClick={() => handleKeyPress("6")}>6</button>
+            <button type="button" className="amount-calc-key" onClick={() => handleKeyPress(".")}>.</button>
+
+            {/* Row 4: 7, 8, 9, ⌫ */}
+            <button type="button" className="amount-calc-key" onClick={() => handleKeyPress("7")}>7</button>
+            <button type="button" className="amount-calc-key" onClick={() => handleKeyPress("8")}>8</button>
+            <button type="button" className="amount-calc-key" onClick={() => handleKeyPress("9")}>9</button>
+            <button type="button" className="amount-calc-key op" onClick={handleBackspace} aria-label="Backspace">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z" />
+                <line x1="18" y1="9" x2="12" y2="15" />
+                <line x1="12" y1="9" x2="18" y2="15" />
+              </svg>
+            </button>
+
+            {/* Row 5: 0 (span 3), OK */}
+            <button type="button" className="amount-calc-key zero" onClick={() => handleKeyPress("0")}>0</button>
+            <button type="button" className="amount-calc-key ok" onClick={handleConfirm}>OK</button>
+          </div>
         </div>
       </div>
     </div>
@@ -2552,16 +2547,13 @@ function SmartAmountInput({
   autoFocus = false,
   required = true
 }) {
-  const [rawText, setRawText] = useState(value !== undefined && value !== null ? String(value) : "");
   const [showKeypad, setShowKeypad] = useState(false);
+  const [rawText, setRawText] = useState(value !== undefined && value !== null ? String(value) : "");
   const inputRef = useRef(null);
 
   useEffect(() => {
     if (value !== undefined && value !== null && String(value) !== rawText) {
-      const currentEval = parseAndEvaluateAmount(rawText);
-      if (!currentEval.isExpression) {
-        setRawText(String(value));
-      }
+      setRawText(String(value));
     }
   }, [value]);
 
@@ -2581,77 +2573,39 @@ function SmartAmountInput({
         return;
       }
     }
-
     setRawText(val);
     if (onChange) onChange(val);
   };
 
-  const handleKeypadPress = key => {
-    const nextVal = handleKeypadInput(rawText, key);
-    setRawText(nextVal);
-    if (onChange) onChange(nextVal);
-    inputRef.current?.focus();
-  };
-
-  const handleKeypadClear = () => {
-    setRawText("");
-    if (onChange) onChange("");
-    inputRef.current?.focus();
-  };
-
-  const handleKeypadBackspace = () => {
-    const nextVal = handleKeypadInput(rawText, "⌫");
-    setRawText(nextVal);
-    if (onChange) onChange(nextVal);
-    inputRef.current?.focus();
-  };
-
-  const handleKeypadCalculate = () => {
-    if (evalState.valid && evalState.result !== null) {
-      const finalStr = String(evalState.result);
-      setRawText(finalStr);
-      if (onChange) onChange(finalStr);
-    }
-    inputRef.current?.focus();
-  };
-
-  const handleApplyCalculated = () => {
-    if (evalState.valid && evalState.result !== null) {
-      const finalStr = String(evalState.result);
-      setRawText(finalStr);
-      if (onChange) onChange(finalStr);
-      inputRef.current?.focus();
-    }
+  const handleApplyFromSheet = finalVal => {
+    setRawText(finalVal);
+    if (onChange) onChange(finalVal);
   };
 
   return (
     <div className={`smart-amount-box ${type}`}>
       <div className="smart-amount-label-row">
         <label>
-          {type === "expense" && <span className="type-dot expense">🔻 Expense Amount</span>}
-          {type === "income" && <span className="type-dot income">🔺 Income Amount</span>}
-          {type === "neutral" && <span>{label}</span>}
+          {type === "expense" && <span className="type-dot expense">Amount ({currencySymbol})</span>}
+          {type === "income" && <span className="type-dot income">Amount ({currencySymbol})</span>}
+          {type === "neutral" && <span>{label} ({currencySymbol})</span>}
         </label>
-        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-          {evalState.isExpression && evalState.valid && evalState.result !== null && (
-            <button type="button" className="smart-amount-apply-chip" onClick={handleApplyCalculated}>
-              <span>✨ = {currencySymbol} {evalState.result.toLocaleString("en-IN")}</span>
-              <small>Tap to use</small>
-            </button>
-          )}
+        {evalState.isExpression && evalState.valid && evalState.result !== null && (
           <button
             type="button"
-            className="smart-amount-keypad-toggle-btn"
-            onClick={() => setShowKeypad(!showKeypad)}
-            title="Toggle Calculator Keypad"
+            className="smart-amount-apply-chip"
+            onClick={() => {
+              const res = String(evalState.result);
+              setRawText(res);
+              if (onChange) onChange(res);
+            }}
           >
-            <Icons.Calculator size={13} />
-            <span>{showKeypad ? "Hide Keypad" : "Keypad"}</span>
+            <span>✨ = {currencySymbol} {evalState.result.toLocaleString("en-IN")}</span>
           </button>
-        </div>
+        )}
       </div>
 
-      <div className="smart-amount-input-row">
+      <div className="smart-amount-input-row" onClick={() => setShowKeypad(true)}>
         <span className="smart-currency-symbol">{currencySymbol}</span>
         <input
           ref={inputRef}
@@ -2665,6 +2619,18 @@ function SmartAmountInput({
           autoComplete="off"
           spellCheck="false"
         />
+        <button
+          type="button"
+          className="smart-amount-calc-trigger"
+          onClick={e => {
+            e.stopPropagation();
+            setShowKeypad(true);
+          }}
+          title="Open Calculator Keypad"
+          aria-label="Calculator"
+        >
+          <Icons.Calculator size={20} />
+        </button>
       </div>
 
       {evalState.isExpression && (
@@ -2673,55 +2639,29 @@ function SmartAmountInput({
             <div className="smart-amount-error-pill">
               <Icons.AlertCircle size={13} /> {evalState.error}
             </div>
-          ) : evalState.isIncomplete ? (
-            <div className="smart-amount-hint-pill">
-              <Icons.Clock size={13} /> Typing calculation... (preview: {currencySymbol}{evalState.result?.toLocaleString("en-IN") || 0})
-            </div>
           ) : (
-            <div className="smart-amount-success-pill" onClick={handleApplyCalculated}>
+            <div
+              className="smart-amount-success-pill"
+              onClick={() => {
+                const res = String(evalState.result);
+                setRawText(res);
+                if (onChange) onChange(res);
+              }}
+            >
               <Icons.CheckCircle2 size={13} /> Calculated amount: <b>{currencySymbol} {evalState.result?.toLocaleString("en-IN")}</b>
             </div>
           )}
         </div>
       )}
 
-      {/* Modern Circular Keypad Drawer */}
-      {showKeypad ? (
-        <div className="smart-amount-keypad-drawer">
-          <ModernCircularKeypad
-            onKeyPress={handleKeypadPress}
-            onCalculate={handleKeypadCalculate}
-            onClear={handleKeypadClear}
-            onBackspace={handleKeypadBackspace}
-          />
-        </div>
-      ) : (
-        <div className="smart-amount-operators-bar">
-          {[
-            { label: "+", val: "+" },
-            { label: "−", val: "-" },
-            { label: "×", val: "×" },
-            { label: "÷", val: "÷" },
-            { label: "%", val: "%" },
-            { label: "C", val: "C", isClear: true },
-            { label: "=", val: "=", isEqual: true }
-          ].map(btn => (
-            <button
-              key={btn.label}
-              type="button"
-              className={`smart-op-btn ${btn.isClear ? "clear" : ""} ${btn.isEqual ? "equal" : ""}`}
-              onClick={() => {
-                if (btn.isClear) handleKeypadClear();
-                else if (btn.isEqual) handleKeypadCalculate();
-                else handleKeypadPress(btn.val);
-              }}
-              title={btn.isEqual ? "Calculate" : btn.isClear ? "Clear" : `Insert ${btn.label}`}
-            >
-              {btn.label}
-            </button>
-          ))}
-        </div>
-      )}
+      {/* Integrated Bottom Sheet Calculator Keypad Matching Screenshot */}
+      <AmountKeypadSheet
+        isOpen={showKeypad}
+        onClose={() => setShowKeypad(false)}
+        initialValue={rawText}
+        onApply={handleApplyFromSheet}
+        currencySymbol={currencySymbol}
+      />
     </div>
   );
 }
@@ -2729,7 +2669,7 @@ function SmartAmountInput({
 // ----------------------------------------------------
 // TRANSACTION FORM
 // ----------------------------------------------------
-function TransactionForm({ type, onSave, categories, initial, currencySymbol = "₹" }) {
+function TransactionForm({ type, onTypeChange, onSave, categories, initial, currencySymbol = "₹" }) {
   const catOptions = useMemo(() => {
     const list = categories.filter(c => (typeof c === "string" ? true : c.type === type));
     const names = list.map(c => (typeof c === "string" ? c : c.name));
@@ -2795,6 +2735,25 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
   return (
     <Card>
       <form onSubmit={submit} className="form">
+        {onTypeChange && !initial && (
+          <div className="tx-type-toggle-bar">
+            <button
+              type="button"
+              className={`tx-type-toggle-btn ${type === "expense" ? "active expense" : ""}`}
+              onClick={() => onTypeChange("expense")}
+            >
+              Expense
+            </button>
+            <button
+              type="button"
+              className={`tx-type-toggle-btn ${type === "income" ? "active income" : ""}`}
+              onClick={() => onTypeChange("income")}
+            >
+              Income
+            </button>
+          </div>
+        )}
+
         <SmartAmountInput
           value={f.amount}
           onChange={val => set("amount", val)}
@@ -2841,7 +2800,7 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
 
         {/* Receipt Attachment */}
         <div style={{ marginTop: "16px" }}>
-          <span style={{ display: "block", fontSize: "12.5px", fontWeight: 700, marginBottom: "6px", color: "#4b554b" }}>
+          <span style={{ display: "block", fontSize: "12.5px", fontWeight: 700, marginBottom: "6px", color: "var(--text-secondary, #4b554b)" }}>
             Attach Receipt / Bill (Optional)
           </span>
           {f.receipt ? (
@@ -2860,7 +2819,7 @@ function TransactionForm({ type, onSave, categories, initial, currencySymbol = "
             <div className="receipt-upload-area" onClick={() => fileInputRef.current?.click()}>
               <Icons.Camera size={24} color="#0f9f6e" />
               <div style={{ fontSize: "13px", fontWeight: 600 }}>Tap to attach receipt photo</div>
-              <div style={{ fontSize: "11px", color: "#7b857b" }}>Stores locally on device (no cloud)</div>
+              <div style={{ fontSize: "11px", color: "var(--text-muted, #7b857b)" }}>Stores locally on device (no cloud)</div>
               <input
                 ref={fileInputRef}
                 type="file"
@@ -2907,9 +2866,9 @@ function Field({ label, children }) {
 // ----------------------------------------------------
 // STATEMENT PREVIEW MODAL FOR ANDROID & DESKTOP
 // ----------------------------------------------------
-function ReportStatementModal({ result, money, userName, currencyCode, onDownload, onShare, onClose }) {
+function ReportStatementModal({ result, money, userName, currencyCode, onDownload, onShare, onOpenPDF, onClose }) {
   if (!result) return null;
-  const { monthName, filename, income, expense, savings, transactions, catBreakdown, blobUrl } = result;
+  const { monthName, filename, income, expense, savings, transactions, catBreakdown } = result;
 
   return (
     <div className="modalbg" onClick={onClose}>
@@ -2918,12 +2877,12 @@ function ReportStatementModal({ result, money, userName, currencyCode, onDownloa
         onClick={e => e.stopPropagation()}
         style={{ maxWidth: "720px", width: "95vw", maxHeight: "90vh", display: "flex", flexDirection: "column", padding: 0 }}
       >
-        <div className="modalhead" style={{ padding: "16px 20px 12px", borderBottom: "1px solid var(--border, #e5e9e5)" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-            <div style={{ width: "36px", height: "36px", borderRadius: "10px", background: "var(--brand-bg, #e5f7f0)", color: "var(--brand, #087f5b)", display: "grid", placeItems: "center" }}>
+        <div className="modalhead" style={{ padding: "16px 20px 12px", borderBottom: "1px solid var(--border, #e5e9e5)", flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
+            <div style={{ width: "36px", height: "36px", borderRadius: "10px", background: "var(--brand-bg, #e5f7f0)", color: "var(--brand, #087f5b)", display: "grid", placeItems: "center", flexShrink: 0 }}>
               <Icons.FileText size={20} />
             </div>
-            <div>
+            <div style={{ minWidth: 0 }}>
               <h3 style={{ margin: 0, fontSize: "16px" }}>Financial Statement Preview</h3>
               <small style={{ color: "var(--text-muted, #7b857b)" }}>{monthName} • {userName}</small>
             </div>
@@ -2931,7 +2890,7 @@ function ReportStatementModal({ result, money, userName, currencyCode, onDownloa
           <button className="iconbtn" onClick={onClose} aria-label="Close Preview">✕</button>
         </div>
 
-        <div style={{ padding: "20px", overflowY: "auto", flex: 1 }}>
+        <div style={{ padding: "20px", overflowY: "auto", flex: 1, minHeight: 0, WebkitOverflowScrolling: "touch" }}>
           {/* Header Banner */}
           <div className="statement-header-banner">
             <div>
@@ -2966,18 +2925,21 @@ function ReportStatementModal({ result, money, userName, currencyCode, onDownloa
           {/* Category Breakdown */}
           {catBreakdown && catBreakdown.length > 0 && (
             <div style={{ marginTop: "20px" }}>
-              <h4 style={{ margin: "0 0 10px", fontSize: "14px", fontWeight: 700 }}>Expense Breakdown by Category</h4>
-              <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+              <h4 className="statement-section-title">Expense Breakdown by Category</h4>
+              <div className="statement-cat-breakdown-list">
                 {catBreakdown.map(([cat, amt]) => {
                   const pct = expense > 0 ? Math.round((amt / expense) * 100) : 0;
                   return (
-                    <div key={cat} style={{ background: "var(--card-subtle, #f8faf8)", padding: "8px 12px", borderRadius: "8px", border: "1px solid var(--border-subtle, #edf0ed)" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "13px", marginBottom: "4px" }}>
-                        <span style={{ fontWeight: 600 }}>{cat}</span>
-                        <span><b>{money(amt)}</b> <small style={{ color: "var(--text-muted, #7b857b)" }}>({pct}%)</small></span>
+                    <div key={cat} className="statement-cat-row">
+                      <div className="statement-cat-header">
+                        <span className="statement-cat-name">{cat}</span>
+                        <span className="statement-cat-amount-group">
+                          <b className="statement-cat-amount">{money(amt)}</b>{" "}
+                          <small className="statement-cat-pct">({pct}%)</small>
+                        </span>
                       </div>
-                      <div style={{ height: "6px", background: "var(--border, #e5e9e5)", borderRadius: "3px", overflow: "hidden" }}>
-                        <div style={{ height: "100%", width: `${pct}%`, background: "var(--brand, #0f9f6e)", borderRadius: "3px" }} />
+                      <div className="statement-cat-progress-track">
+                        <div className="statement-cat-progress-fill" style={{ width: `${pct}%` }} />
                       </div>
                     </div>
                   );
@@ -3026,24 +2988,22 @@ function ReportStatementModal({ result, money, userName, currencyCode, onDownloa
 
         {/* Footer Actions */}
         <div className="report-preview-actions">
-          <button className="primary" onClick={onDownload} style={{ flex: 1, minHeight: "46px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}>
+          <button type="button" className="primary" onClick={onDownload} style={{ flex: "1 1 150px", minHeight: "46px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}>
             <Icons.Download size={18} /> Download / Save PDF
           </button>
-          <button className="secondary" onClick={onShare} style={{ flex: 1, minHeight: "46px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}>
+          <button type="button" className="secondary" onClick={onShare} style={{ flex: "1 1 130px", minHeight: "46px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px" }}>
             <Icons.Share2 size={18} /> Share PDF
           </button>
-          {!Capacitor.isNativePlatform() && blobUrl && (
-            <button
-              type="button"
-              className="secondary"
-              onClick={() => window.open(blobUrl, "_blank")}
-              title="Open raw PDF in new browser tab"
-              style={{ minHeight: "46px", display: "flex", alignItems: "center", justifyContent: "center", gap: "6px", padding: "0 12px" }}
-            >
-              <Icons.ExternalLink size={16} /> Open PDF
-            </button>
-          )}
-          <button className="secondary" onClick={onClose} style={{ minHeight: "46px", padding: "0 16px" }}>
+          <button
+            type="button"
+            className="secondary"
+            onClick={onOpenPDF}
+            title="Open PDF in viewer"
+            style={{ flex: "1 1 110px", minHeight: "46px", display: "flex", alignItems: "center", justifyContent: "center", gap: "6px", padding: "0 12px" }}
+          >
+            <Icons.ExternalLink size={16} /> Open PDF
+          </button>
+          <button type="button" className="secondary" onClick={onClose} style={{ minHeight: "46px", padding: "0 16px" }}>
             Close
           </button>
         </div>
@@ -3096,8 +3056,12 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
 
       const filename = getPDFFilename(selectedMonth);
       const monthName = getMonthYearLabel(selectedMonth);
-      const base64Data = doc.output("datauristring").split(",")[1];
-      
+      const rawDataUri = doc.output("datauristring") || "";
+      const base64Data = rawDataUri.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "").trim();
+      if (!base64Data) {
+        throw new Error("Generated PDF content is empty.");
+      }
+
       let blobUrl = null;
       try {
         const blob = doc.output("blob");
@@ -3129,17 +3093,16 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
   const handleDownload = async () => {
     if (!generatedResult) return;
     try {
-      const result = await exportAndSaveFile({
+      const result = await savePDFFile({
         filename: generatedResult.filename,
-        base64Data: generatedResult.base64Data,
-        mimeType: "application/pdf",
-        dialogTitle: "Save / Download Kharcha Book Report"
+        base64Data: generatedResult.base64Data
       });
 
+      if (result.canceled) return;
       if (result.success) {
-        notify("✓ Report downloaded successfully");
-      } else if (result.error && !result.canceled) {
-        notify("Unable to export report. Please try again.");
+        notify(result.message || "✓ Report downloaded successfully");
+      } else {
+        notify(result.error || "Unable to export report. Please try again.");
       }
     } catch (err) {
       console.error("Report download error:", err);
@@ -3152,20 +3115,43 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
     try {
       const summaryText = `📊 ${APP_NAME} Report (${generatedResult.monthName}) for ${userName}\n• Total Income: ${money(generatedResult.income)}\n• Total Expense: ${money(generatedResult.expense)}\n• Net Savings: ${money(generatedResult.savings)}\n\nGenerated with ${APP_NAME} Offline App.`;
 
-      const result = await exportAndSaveFile({
+      const result = await sharePDFFile({
         filename: generatedResult.filename,
         base64Data: generatedResult.base64Data,
-        mimeType: "application/pdf",
-        dialogTitle: "Share Monthly Report",
+        title: `${APP_NAME} Report — ${generatedResult.monthName}`,
         text: summaryText
       });
 
+      if (result.canceled) return;
       if (result.success) {
-        notify("Report ready to share!");
+        notify(result.message || "Report ready to share!");
+      } else {
+        notify(result.error || "Unable to share report. Please try again.");
       }
     } catch (err) {
       console.error("Share error:", err);
-      handleDownload();
+      notify("Unable to share report. Please try again.");
+    }
+  };
+
+  const handleOpenPDF = async () => {
+    if (!generatedResult) return;
+    try {
+      const result = await openPDFFile({
+        filename: generatedResult.filename,
+        base64Data: generatedResult.base64Data,
+        blobUrl: generatedResult.blobUrl
+      });
+
+      if (result.canceled) return;
+      if (!result.success) {
+        notify(result.error || "Unable to open PDF on this device.");
+      } else if (result.message) {
+        notify(result.message);
+      }
+    } catch (err) {
+      console.error("Open PDF error:", err);
+      notify("Unable to open PDF on this device.");
     }
   };
 
@@ -3206,33 +3192,33 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
       {generatedResult && !showPreviewModal && (
         <Modal onClose={() => setGeneratedResult(null)} title="Report Generated Successfully">
           <div style={{ textAlign: "center", padding: "10px 0" }}>
-            <div style={{ width: "56px", height: "56px", borderRadius: "16px", background: "#e5f7f0", color: "#087f5b", display: "grid", placeItems: "center", margin: "0 auto 12px" }}>
+            <div style={{ width: "56px", height: "56px", borderRadius: "16px", background: "var(--brand-bg, #e5f7f0)", color: "var(--brand, #087f5b)", display: "grid", placeItems: "center", margin: "0 auto 12px" }}>
               <Icons.FileCheck size={32} />
             </div>
 
             <h3 style={{ margin: "0 0 4px", fontSize: "18px" }}>{generatedResult.monthName} Report</h3>
-            <p style={{ margin: "0 0 16px", color: "#667066", fontSize: "13px" }}>
+            <p style={{ margin: "0 0 16px", color: "var(--text-muted, #667066)", fontSize: "13px", overflowWrap: "anywhere" }}>
               File: <b>{generatedResult.filename}</b>
             </p>
 
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "10px", margin: "16px 0", textAlign: "left" }}>
-              <div style={{ padding: "10px 12px", background: "#f8faf8", borderRadius: "10px", border: "1px solid #edf0ed" }}>
-                <small style={{ color: "#7b857b", display: "block", fontSize: "11px" }}>INCOME</small>
-                <b style={{ color: "#0f9f6e", fontSize: "15px" }}>{money(generatedResult.income)}</b>
+            <div className="report-quick-stats-grid">
+              <div className="report-quick-stat" style={{ padding: "10px 12px", borderRadius: "10px" }}>
+                <small style={{ display: "block", fontSize: "11px", fontWeight: 700 }}>INCOME</small>
+                <b style={{ color: "var(--income, #0f9f6e)", fontSize: "15px" }}>{money(generatedResult.income)}</b>
               </div>
-              <div style={{ padding: "10px 12px", background: "#f8faf8", borderRadius: "10px", border: "1px solid #edf0ed" }}>
-                <small style={{ color: "#7b857b", display: "block", fontSize: "11px" }}>EXPENSE</small>
-                <b style={{ color: "#ef4444", fontSize: "15px" }}>{money(generatedResult.expense)}</b>
+              <div className="report-quick-stat" style={{ padding: "10px 12px", borderRadius: "10px" }}>
+                <small style={{ display: "block", fontSize: "11px", fontWeight: 700 }}>EXPENSE</small>
+                <b style={{ color: "var(--expense, #ef4444)", fontSize: "15px" }}>{money(generatedResult.expense)}</b>
               </div>
-              <div style={{ padding: "10px 12px", background: "#f8faf8", borderRadius: "10px", border: "1px solid #edf0ed" }}>
-                <small style={{ color: "#7b857b", display: "block", fontSize: "11px" }}>SAVINGS</small>
-                <b style={{ color: generatedResult.savings >= 0 ? "#0f9f6e" : "#ef4444", fontSize: "15px" }}>
+              <div className="report-quick-stat" style={{ padding: "10px 12px", borderRadius: "10px" }}>
+                <small style={{ display: "block", fontSize: "11px", fontWeight: 700 }}>SAVINGS</small>
+                <b style={{ color: generatedResult.savings >= 0 ? "var(--income, #0f9f6e)" : "var(--expense, #ef4444)", fontSize: "15px" }}>
                   {money(generatedResult.savings)}
                 </b>
               </div>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px", marginTop: "20px" }}>
+            <div className="report-quick-actions-grid">
               <button
                 type="button"
                 className="secondary"
@@ -3268,6 +3254,7 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
           currencyCode={currencyCode}
           onDownload={handleDownload}
           onShare={handleShare}
+          onOpenPDF={handleOpenPDF}
           onClose={() => setShowPreviewModal(false)}
         />
       )}
@@ -4457,7 +4444,7 @@ function CategoriesManager({ categories, setData, notify, tx }) {
           </Field>
 
           <div style={{ gridColumn: "1 / -1" }}>
-            <span style={{ display: "block", fontSize: "12.5px", fontWeight: 700, marginBottom: "8px", color: "#4b554b" }}>
+            <span className="category-field-label" style={{ display: "block", fontSize: "12.5px", fontWeight: 700, marginBottom: "8px" }}>
               Tag Color
             </span>
             <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
@@ -4471,7 +4458,7 @@ function CategoriesManager({ categories, setData, notify, tx }) {
                     height: "30px",
                     borderRadius: "50%",
                     backgroundColor: c,
-                    border: color === c ? "3px solid #111" : "2px solid transparent"
+                    border: color === c ? "3px solid var(--text-primary, #111)" : "2px solid transparent"
                   }}
                 />
               ))}
@@ -4495,11 +4482,11 @@ function CategoriesManager({ categories, setData, notify, tx }) {
               <div className="category-item" key={catName}>
                 <div className="category-tag">
                   <span className="category-color-dot" style={{ backgroundColor: catColor }} />
-                  <span>{catName}</span>
-                  <small style={{ color: "#7b857b", fontWeight: 400 }}>({count} tx)</small>
+                  <span className="category-name">{catName}</span>
+                  <small className="category-count">({count} tx)</small>
                 </div>
-                <button title="Delete Category" onClick={() => deleteCategory(catName)}>
-                  <Icons.Trash2 size={16} color="#ef4444" />
+                <button className="category-delete-btn" title="Delete Category" onClick={() => deleteCategory(catName)}>
+                  <Icons.Trash2 size={16} />
                 </button>
               </div>
             );
@@ -4516,11 +4503,11 @@ function CategoriesManager({ categories, setData, notify, tx }) {
               <div className="category-item" key={catName}>
                 <div className="category-tag">
                   <span className="category-color-dot" style={{ backgroundColor: catColor }} />
-                  <span>{catName}</span>
-                  <small style={{ color: "#7b857b", fontWeight: 400 }}>({count} tx)</small>
+                  <span className="category-name">{catName}</span>
+                  <small className="category-count">({count} tx)</small>
                 </div>
-                <button title="Delete Category" onClick={() => deleteCategory(catName)}>
-                  <Icons.Trash2 size={16} color="#ef4444" />
+                <button className="category-delete-btn" title="Delete Category" onClick={() => deleteCategory(catName)}>
+                  <Icons.Trash2 size={16} />
                 </button>
               </div>
             );
@@ -4774,7 +4761,7 @@ function Recurring({ data, setData, notify, money, onLogPayment, categories = []
 
         {tab === "expense" && (
           <div style={{ marginTop: "12px" }}>
-            <small style={{ color: "#667066", display: "block", marginBottom: "6px" }}>Popular Subscriptions Quick Pick:</small>
+            <small style={{ color: "var(--text-muted, #667066)", display: "block", marginBottom: "6px" }}>Popular Subscriptions Quick Pick:</small>
             <div className="sub-presets">
               {presets.map(p => (
                 <button key={p.name} type="button" className="sub-preset-chip" onClick={() => applyPreset(p)}>
@@ -4865,7 +4852,7 @@ function Recurring({ data, setData, notify, money, onLogPayment, categories = []
           const isDue = r.nextDueDate && r.nextDueDate <= today();
           return (
             <div className="sub-card" key={r.id}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "10px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "10px" }}>
                 <div>
                   <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", marginBottom: "4px" }}>
                     <b style={{ fontSize: "16px" }}>{r.name}</b>
@@ -4876,7 +4863,7 @@ function Recurring({ data, setData, notify, money, onLogPayment, categories = []
                     {isDue && <span className="badge-tag due">⚠️ DUE TODAY</span>}
                   </div>
                   <div style={{ fontSize: "18px", fontWeight: 800, color: r.type === "expense" ? "#ef4444" : "#0f9f6e", margin: "4px 0" }}>
-                    {money(r.amount)} <span style={{ fontSize: "12.5px", fontWeight: 500, color: "#667066" }}>/ {r.frequency.toLowerCase()}</span>
+                    {money(r.amount)} <span style={{ fontSize: "12.5px", fontWeight: 500, color: "var(--text-muted, #667066)" }}>/ {r.frequency.toLowerCase()}</span>
                   </div>
                 </div>
 
@@ -4900,7 +4887,7 @@ function Recurring({ data, setData, notify, money, onLogPayment, categories = []
                 </div>
               </div>
 
-              <div style={{ display: "flex", gap: "16px", flexWrap: "wrap", marginTop: "10px", fontSize: "12.5px", color: "#667066", borderTop: "1px solid #edf2ed", paddingTop: "10px" }}>
+              <div style={{ display: "flex", gap: "16px", flexWrap: "wrap", marginTop: "10px", fontSize: "12.5px", color: "var(--text-muted, #667066)", borderTop: "1px solid var(--border-subtle, #edf2ed)", paddingTop: "10px" }}>
                 <span>📁 <b>{r.category}</b></span>
                 <span>💳 <b>{r.method}</b></span>
                 <span>📅 Next Due: <b>{formatShortDate(r.nextDueDate)}</b></span>
@@ -4960,7 +4947,7 @@ function RestorePreviewModal({ candidate, onMerge, onReplace, onClose }) {
         <div className="backup-meta-banner">
           <div>
             <b>{APP_NAME} Backup File</b>
-            <small style={{ display: "block", color: "#667066" }}>
+            <small style={{ display: "block", color: "var(--text-muted, #667066)" }}>
               Exported: {sanitized.exportedAt ? formatShortDate(sanitized.exportedAt.slice(0, 10)) : "Unknown date"} • Version: {sanitized.appVersion || "2.0.0"}
             </small>
           </div>
@@ -4969,16 +4956,16 @@ function RestorePreviewModal({ candidate, onMerge, onReplace, onClose }) {
 
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px", margin: "16px 0" }}>
           <div className="preview-stat-card">
-            <span style={{ fontSize: "12px", color: "#667066" }}>Backup Transactions</span>
+            <span style={{ fontSize: "12px", color: "var(--text-muted, #667066)" }}>Backup Transactions</span>
             <b style={{ fontSize: "18px", display: "block", margin: "2px 0" }}>{sanitized.transactions.length} total</b>
-            <small style={{ color: "#0f9f6e", fontWeight: 600 }}>{newTxCount} new • {dupTxCount} already present</small>
+            <small style={{ color: "var(--brand, #0f9f6e)", fontWeight: 600 }}>{newTxCount} new • {dupTxCount} already present</small>
           </div>
           <div className="preview-stat-card">
-            <span style={{ fontSize: "12px", color: "#667066" }}>Other Data Items</span>
+            <span style={{ fontSize: "12px", color: "var(--text-muted, #667066)" }}>Other Data Items</span>
             <b style={{ fontSize: "18px", display: "block", margin: "2px 0" }}>
               {(sanitized.budgets?.length || 0) + (sanitized.goals?.length || 0) + (sanitized.debts?.length || 0) + (sanitized.recurring?.length || 0)} items
             </b>
-            <small style={{ color: "#667066" }}>
+            <small style={{ color: "var(--text-muted, #667066)" }}>
               {sanitized.budgets?.length || 0} budgets, {sanitized.goals?.length || 0} goals, {sanitized.recurring?.length || 0} subs
             </small>
           </div>
@@ -5009,7 +4996,7 @@ function RestorePreviewModal({ candidate, onMerge, onReplace, onClose }) {
         </div>
 
         <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "16px" }}>
-          <button className="textbtn" onClick={onClose} style={{ color: "#667066" }}>
+          <button className="textbtn" onClick={onClose} style={{ color: "var(--text-muted, #667066)" }}>
             Cancel / Abort
           </button>
         </div>
@@ -5028,7 +5015,7 @@ function ResetConfirmationModal({ onConfirm, onExportBackupFirst, onClose }) {
         <p style={{ color: "#b91c1c", fontWeight: 700, fontSize: "14.5px", margin: "0 0 10px" }}>
           Are you sure you want to delete all financial data?
         </p>
-        <p style={{ fontSize: "13px", color: "#4b554b", lineHeight: "1.5", margin: "0 0 16px" }}>
+        <p style={{ fontSize: "13px", color: "var(--text-secondary, #4b554b)", lineHeight: "1.5", margin: "0 0 16px" }}>
           This will permanently delete all transactions, budgets, savings goals, debts, and custom settings from this device.
         </p>
 
@@ -5051,7 +5038,7 @@ function ResetConfirmationModal({ onConfirm, onExportBackupFirst, onClose }) {
 
           <button
             className="textbtn"
-            style={{ padding: "8px", textAlign: "center", color: "#667066" }}
+            style={{ padding: "8px", textAlign: "center", color: "var(--text-muted, #667066)" }}
             onClick={onClose}
           >
             Cancel
@@ -5065,7 +5052,26 @@ function ResetConfirmationModal({ onConfirm, onExportBackupFirst, onClose }) {
 // ----------------------------------------------------
 // SETTINGS
 // ----------------------------------------------------
-function Settings({ data, setData, exportJSON, exportCSV, onShowRestorePreview, onOpenResetModal, notify, onEditProfile }) {
+function Settings({
+  data,
+  setData,
+  exportJSON,
+  exportCSV,
+  onShowRestorePreview,
+  onOpenResetModal,
+  notify,
+  onEditProfile,
+  authUser,
+  authRecoveryMode,
+  onClearAuthRecovery,
+  updateState,
+  onCheckUpdates,
+  onOpenUpdateModal,
+  onDownloadUpdate,
+  onCancelUpdateDownload,
+  onInstallUpdate,
+  onOpenUnknownSources
+}) {
   const fileInputRef = useRef(null);
 
   const importFile = async e => {
@@ -5197,7 +5203,7 @@ function Settings({ data, setData, exportJSON, exportCSV, onShowRestorePreview, 
             ref={fileInputRef}
             type="file"
             className="file-hidden-input"
-            accept=".json,application/json,text/plain,*/*"
+            accept={Capacitor.isNativePlatform() ? "*/*" : ".json,application/json,text/plain"}
             onChange={importFile}
           />
           <button type="button" onClick={exportCSV}>
@@ -5205,7 +5211,7 @@ function Settings({ data, setData, exportJSON, exportCSV, onShowRestorePreview, 
           </button>
         </div>
 
-        <div style={{ marginTop: "14px", fontSize: "12.5px", color: "#667066" }}>
+        <div style={{ marginTop: "14px", fontSize: "12.5px", color: "var(--text-muted, #667066)" }}>
           Last backup: <b>{lastBackup}</b>
         </div>
 
@@ -5213,6 +5219,25 @@ function Settings({ data, setData, exportJSON, exportCSV, onShowRestorePreview, 
           🔒 <b>Your financial data stays on this device.</b> No cloud, no external servers, no tracking.
         </p>
       </Card>
+
+      {/* Optional Supabase Online Account */}
+      <AuthSection
+        sessionUser={authUser}
+        recoveryMode={authRecoveryMode}
+        onClearRecovery={onClearAuthRecovery}
+        notify={notify}
+      />
+
+      {/* Centralized APK Update System */}
+      <UpdateSection
+        updateState={updateState}
+        onCheckNow={onCheckUpdates}
+        onOpenModal={onOpenUpdateModal}
+        onDownload={onDownloadUpdate}
+        onCancelDownload={onCancelUpdateDownload}
+        onInstall={onInstallUpdate}
+        onOpenUnknownSources={onOpenUnknownSources}
+      />
 
       {/* About Screen */}
       <Card>
@@ -5222,12 +5247,12 @@ function Settings({ data, setData, exportJSON, exportCSV, onShowRestorePreview, 
           </div>
           <div>
             <h3 style={{ margin: 0, fontSize: "16px" }}>{APP_NAME}</h3>
-            <p style={{ margin: "2px 0 0", color: "#667066", fontSize: "13px" }}>
+            <p style={{ margin: "2px 0 0", color: "var(--text-muted, #667066)", fontSize: "13px" }}>
               Track your money. Control your future.
             </p>
           </div>
         </div>
-        <div style={{ fontSize: "12px", color: "#7b857b" }}>
+        <div style={{ fontSize: "12px", color: "var(--text-muted, #7b857b)" }}>
           Version {APP_VERSION} • Production Offline Finance Engine
         </div>
       </Card>

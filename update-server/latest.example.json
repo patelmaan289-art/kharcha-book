@@ -1,0 +1,15 @@
+{
+  "app_id": "com.vault.expense",
+  "version_name": "2.1.0",
+  "version_code": 3,
+  "minimum_supported_version_code": 2,
+  "apk_url": "https://yourdomain.com/downloads/kharcha-book-2.1.0.apk",
+  "sha256": "REPLACE_WITH_ACTUAL_64_CHAR_LOWERCASE_SHA256_CHECKSUM",
+  "release_date": "2026-12-26",
+  "mandatory_update": false,
+  "release_notes": [
+    "Optional Supabase online account authentication",
+    "Centralized HTTPS APK update checker with SHA-256 and signature verification",
+    "Improved mobile export/import, reports preview/download/share, and dark mode contrast"
+  ]
+}
