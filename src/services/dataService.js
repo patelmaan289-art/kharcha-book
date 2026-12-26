@@ -392,9 +392,7 @@ export function createSafeStorageService(storage, options = {}) {
     },
     load() {
       try {
-        const primaryRaw = storage.getItem(STORAGE_KEY);
-        const legacyRaw = primaryRaw ? null : storage.getItem(LEGACY_STORAGE_KEY);
-        const raw = primaryRaw || legacyRaw;
+        const raw = storage.getItem(STORAGE_KEY);
         if (!raw) {
           writeLocked = false;
           lastLoadError = null;
@@ -402,25 +400,17 @@ export function createSafeStorageService(storage, options = {}) {
         }
 
         const parsed = JSON.parse(raw);
-        const { data, fromVersion, migrated } = migrateDatabase(parsed, options);
-
-        if (migrated || Boolean(legacyRaw)) {
-          // Always preserve raw pre-migration snapshot before persisting upgraded schema
-          const snapKey = `kharcha-book-pre-migration-v${fromVersion}-${Date.now()}`;
-          safeSetItem(snapKey, raw);
-          pruneSnapshots("kharcha-book-pre-migration-", 2);
-          safeSetItem(STORAGE_KEY, JSON.stringify(data));
-        }
+        const { data } = migrateDatabase(parsed, options);
 
         writeLocked = false;
         lastLoadError = null;
         return data;
       } catch (err) {
-        // Lock writes so empty fallback state can NEVER overwrite the user's real data!
+        // Lock writes so empty fallback state can NEVER overwrite stored data!
         writeLocked = true;
         lastLoadError = err?.message || "Stored data could not be read safely.";
         try {
-          const raw = storage.getItem(STORAGE_KEY) || storage.getItem(LEGACY_STORAGE_KEY);
+          const raw = storage.getItem(STORAGE_KEY);
           if (raw) {
             const recoveryKey = `kharcha-book-recovery-raw-${Date.now()}`;
             const saved = safeSetItem(recoveryKey, raw);

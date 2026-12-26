@@ -119,7 +119,7 @@ test("preserves custom recurring income regardless of name/category", () => {
   assert.equal(out.recurring[0].name, "House Rent Received");
 });
 
-test("migrates legacy expence-manager-data-v1 safely with pre-migration snapshot", () => {
+test("fresh install ignores legacy expence-manager-data-v1 and starts clean", () => {
   const legacyPayload = {
     user: { name: "Legacy User", onboarded: true },
     categories: ["Food", "Travel"],
@@ -133,15 +133,9 @@ test("migrates legacy expence-manager-data-v1 safely with pre-migration snapshot
   const service = createSafeStorageService(storage);
   const loaded = service.load();
 
-  assert.ok(loaded);
-  assert.equal(loaded.schemaVersion, CURRENT_SCHEMA_VERSION);
-  assert.equal(loaded.transactions.length, 1);
-  assert.equal(loaded.categories[0].name, "Food");
+  assert.equal(loaded, null);
   assert.equal(service.isLocked(), false);
-
-  assert.ok(storage.getItem(STORAGE_KEY));
-  // Verify snapshot was created (via key list)
-  assert.ok(storage.keys().some(k => k.startsWith("kharcha-book-pre-migration-v1-")));
+  assert.equal(storage.getItem(STORAGE_KEY), null);
 });
 
 test("locks writes and preserves raw data when stored JSON is corrupt", () => {

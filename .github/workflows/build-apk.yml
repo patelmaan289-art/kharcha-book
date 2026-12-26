@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
@@ -11,7 +13,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build Debug APK
+    name: Build Signed Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -36,37 +38,89 @@ jobs:
           $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" || true
 
       - name: Install Dependencies
-        run: npm install
+        run: npm ci
+
+      - name: Run Automated Tests
+        run: npm test
+
+      - name: Verify Release Signing Secrets Are Configured
+        env:
+          HAS_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASS: ${{ secrets.RELEASE_STORE_PASSWORD != '' }}
+          HAS_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS != '' }}
+          HAS_KEY_PASS: ${{ secrets.RELEASE_KEY_PASSWORD != '' }}
+        run: |
+          if [ "$HAS_KEYSTORE" != "true" ] || [ "$HAS_STORE_PASS" != "true" ] || [ "$HAS_ALIAS" != "true" ] || [ "$HAS_KEY_PASS" != "true" ]; then
+            echo "::error::Missing permanent release signing secrets (RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD). Refusing to fall back to an ephemeral debug key."
+            exit 1
+          fi
+
+      - name: Decode Release Keystore to Runner Temp
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/kharcha-release.jks"
+          chmod 600 "$RUNNER_TEMP/kharcha-release.jks"
 
       - name: Build Web Assets & Sync Capacitor
+        env:
+          VITE_SUPABASE_URL: ${{ vars.VITE_SUPABASE_URL || secrets.VITE_SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ vars.VITE_SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_SUPABASE_REDIRECT_URL: ${{ vars.VITE_SUPABASE_REDIRECT_URL }}
+          VITE_SUPABASE_ANDROID_REDIRECT_URL: ${{ vars.VITE_SUPABASE_ANDROID_REDIRECT_URL }}
+          VITE_UPDATE_MANIFEST_URL: ${{ vars.VITE_UPDATE_MANIFEST_URL }}
+          VITE_ALLOWED_UPDATE_HOSTS: ${{ vars.VITE_ALLOWED_UPDATE_HOSTS }}
+          VITE_UPDATE_MANIFEST_PUBLIC_KEY: ${{ vars.VITE_UPDATE_MANIFEST_PUBLIC_KEY }}
         run: npm run cap:build
 
       - name: Make Gradlew Executable
         run: chmod +x android/gradlew
 
-      - name: Build Android Debug APK
+      - name: Build Signed Android Release APK
         working-directory: ./android
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+        env:
+          RELEASE_STORE_FILE: ${{ runner.temp }}/kharcha-release.jks
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
 
-      - name: Prepare APK File
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk Kharcha-Book.apk
+      - name: Prepare & Verify APK + SHA-256 Checksum
+        run: |
+          VERSION_NAME=$(node -p "require('./package.json').version")
+          OUT_APK="Kharcha-Book-v${VERSION_NAME}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$OUT_APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$OUT_APK"
+          sha256sum "$OUT_APK" > "${OUT_APK}.sha256"
+          cat "${OUT_APK}.sha256"
+          echo "OUT_APK=$OUT_APK" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
 
-      - name: Upload APK Artifact
+      - name: Remove Temporary Keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kharcha-release.jks"
+
+      - name: Upload Signed APK & Checksum Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Kharcha-Book-APK
-          path: Kharcha-Book.apk
+          name: Kharcha-Book-v${{ env.VERSION_NAME }}-APK
+          path: |
+            ${{ env.OUT_APK }}
+            ${{ env.OUT_APK }}.sha256
           if-no-files-found: error
 
-      - name: Publish GitHub Release
+      - name: Publish Versioned GitHub Release (Tags Only — Never Overwrites v1.0.0)
         uses: softprops/action-gh-release@v2
-        if: github.ref == 'refs/heads/main'
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
-          tag_name: v1.0.0
-          name: "Kharcha Book — Latest Android APK"
+          name: "Kharcha Book v${{ env.VERSION_NAME }}"
+          draft: true
           body: |
-            ### 📱 Kharcha Book Android App
-            Direct download link for the compiled Android APK of Kharcha Book with all latest features.
-          files: Kharcha-Book.apk
+            ### Kharcha Book v${{ env.VERSION_NAME }} (Signed Release)
+            - **SHA-256 checksum:** included in `${{ env.OUT_APK }}.sha256`
+            - **Existing users upgrading from older debug builds:** Export a JSON backup from **Settings → Backup & Restore → Export Backup** first, uninstall the old debug APK once, install this permanently signed APK, and import your backup. All future updates from v${{ env.VERSION_NAME }} onward will install in-place without uninstalling!
+          files: |
+            ${{ env.OUT_APK }}
+            ${{ env.OUT_APK }}.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
