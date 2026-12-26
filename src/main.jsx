@@ -53,7 +53,7 @@ try {
 }
 
 const APP_NAME = "Kharcha Book";
-const APP_VERSION = "2.1.1";
+const APP_VERSION = "2.1.2";
 const STORAGE_KEY = "kharcha-book-data-v1";
 
 const DEFAULT_EXPENSE_CATS = [
@@ -670,7 +670,7 @@ function App() {
     return {
       configured: updateService.isConfigured(),
       isNative: updateService.isNativeAndroid(),
-      installed: { packageName: "com.vault.expense", versionCode: 4, versionName: APP_VERSION },
+      installed: { packageName: "com.vault.expense", versionCode: 5, versionName: APP_VERSION },
       lastCheckedAt: cached?.lastCheckedAt || null,
       manifest: cached?.manifest || null,
       updateAvailable: false,
@@ -792,7 +792,7 @@ function App() {
     const res = await updateService.checkForUpdates({
       force,
       fallbackVersionName: APP_VERSION,
-      fallbackVersionCode: 4
+      fallbackVersionCode: 5
     });
     setUpdateState(s => ({
       ...s,
@@ -2378,9 +2378,20 @@ function SmartAmountInput({
   autoFocus = false,
   required = true
 }) {
+  const isNative = Capacitor.isNativePlatform();
   const [showKeypad, setShowKeypad] = useState(false);
   const [rawText, setRawText] = useState(value !== undefined && value !== null ? String(value) : "");
   const inputRef = useRef(null);
+
+  const openKeypad = () => {
+    if (inputRef.current) {
+      inputRef.current.blur();
+    }
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    setShowKeypad(true);
+  };
 
   useEffect(() => {
     if (value !== undefined && value !== null && String(value) !== rawText) {
@@ -2436,15 +2447,23 @@ function SmartAmountInput({
         )}
       </div>
 
-      <div className="smart-amount-input-row" onClick={() => setShowKeypad(true)}>
+      <div className="smart-amount-input-row" onClick={openKeypad}>
         <span className="smart-currency-symbol">{currencySymbol}</span>
         <input
           ref={inputRef}
           type="text"
+          inputMode={isNative ? "none" : "decimal"}
+          readOnly={isNative}
           placeholder={placeholder}
           value={rawText}
           onChange={handleInputChange}
-          autoFocus={autoFocus}
+          onFocus={e => {
+            if (isNative) {
+              e.target.blur();
+              setShowKeypad(true);
+            }
+          }}
+          autoFocus={autoFocus && !isNative}
           required={required}
           className="smart-amount-input"
           autoComplete="off"
@@ -2455,7 +2474,7 @@ function SmartAmountInput({
           className="smart-amount-calc-trigger"
           onClick={e => {
             e.stopPropagation();
-            setShowKeypad(true);
+            openKeypad();
           }}
           title="Open Calculator Keypad"
           aria-label="Calculator"
