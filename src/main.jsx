@@ -53,7 +53,7 @@ try {
 }
 
 const APP_NAME = "Kharcha Book";
-const APP_VERSION = "2.1.0";
+const APP_VERSION = "2.1.1";
 const STORAGE_KEY = "kharcha-book-data-v1";
 
 const DEFAULT_EXPENSE_CATS = [
@@ -670,7 +670,7 @@ function App() {
     return {
       configured: updateService.isConfigured(),
       isNative: updateService.isNativeAndroid(),
-      installed: { packageName: "com.vault.expense", versionCode: 3, versionName: APP_VERSION },
+      installed: { packageName: "com.vault.expense", versionCode: 4, versionName: APP_VERSION },
       lastCheckedAt: cached?.lastCheckedAt || null,
       manifest: cached?.manifest || null,
       updateAvailable: false,
@@ -792,7 +792,7 @@ function App() {
     const res = await updateService.checkForUpdates({
       force,
       fallbackVersionName: APP_VERSION,
-      fallbackVersionCode: 3
+      fallbackVersionCode: 4
     });
     setUpdateState(s => ({
       ...s,
@@ -913,7 +913,7 @@ function App() {
   const notify = text => setToast(text);
   useEffect(() => {
     if (toast) {
-      const t = setTimeout(() => setToast(""), 2400);
+      const t = setTimeout(() => setToast(""), 3800);
       return () => clearTimeout(t);
     }
   }, [toast]);
@@ -1202,8 +1202,8 @@ function App() {
       if (result.platform === "android") {
         notify(
           result.savedToDocuments
-            ? `✓ Backup saved to Documents/${result.savedFilename || filename}`
-            : "✓ Backup ready to save or share!"
+            ? `Backup saved to Downloads/Kharcha Book/${result.savedFilename || filename}`
+            : "Backup ready to save or share!"
         );
       } else {
         notify("✓ Backup exported and saved successfully!");
@@ -1238,8 +1238,8 @@ function App() {
       if (result.platform === "android") {
         notify(
           result.savedToDocuments
-            ? `✓ CSV saved to Documents/${result.savedFilename || filename}`
-            : "✓ CSV ready to save or share!"
+            ? `CSV saved to Downloads/Kharcha Book/${result.savedFilename || filename}`
+            : "CSV ready to save or share!"
         );
       } else {
         notify("✓ CSV exported and saved successfully!");

@@ -1,6 +1,8 @@
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import { Filesystem, Directory, Encoding } from "@capacitor/filesystem";
 import { Share } from "@capacitor/share";
+
+const FileDownload = registerPlugin("FileDownload");
 
 /**
  * Converts a base64 string to a valid Blob with the given MIME type
@@ -161,25 +163,36 @@ export async function savePDFFile({ filename, base64Data, blob }) {
         return { success: false, platform: "android", error: "PDF data is empty." };
       }
 
-      // 1. Save to Cache (guaranteed writable) and try permanent Documents copy with retry
-      const { cacheUri, docUri, savedFilename, savedToDocuments } = await saveNativeFile({
+      // 1. Primary path (Android 7–16): Save directly to public Downloads/Kharcha Book via MediaStore
+      try {
+        const dlRes = await FileDownload.saveToDownloads({
+          filename,
+          data: cleanBase64,
+          isBase64: true,
+          mimeType: "application/pdf"
+        });
+        if (dlRes?.success) {
+          const location = dlRes.location || `Download/Kharcha Book/${dlRes.savedFilename || filename}`;
+          return {
+            success: true,
+            savedToDownloads: true,
+            savedFilename: dlRes.savedFilename || filename,
+            platform: "android",
+            uri: dlRes.uri || null,
+            message: `Saved to ${location}`
+          };
+        }
+      } catch (dlErr) {
+        console.warn("MediaStore Downloads save failed, falling back to cache + save sheet:", dlErr);
+      }
+
+      // 2. Fallback: write to app Cache and open Android save/share sheet so user can pick a location
+      const cacheUri = await saveToCacheOnly({
         filename,
         data: cleanBase64,
         isBase64: true
       });
 
-      if (savedToDocuments) {
-        return {
-          success: true,
-          savedToDocuments: true,
-          savedFilename,
-          platform: "android",
-          uri: docUri,
-          message: `✓ Saved PDF to Documents/${savedFilename}`
-        };
-      }
-
-      // 2. Fallback if Android scoped storage blocked Documents write: open save/share sheet
       try {
         await Share.share({
           title: filename,
@@ -188,7 +201,7 @@ export async function savePDFFile({ filename, base64Data, blob }) {
         });
         return {
           success: true,
-          savedToDocuments: false,
+          savedToDownloads: false,
           platform: "android",
           uri: cacheUri,
           message: "Choose a folder or app to save your PDF."
@@ -378,7 +391,28 @@ export async function exportAndSaveFile({
     const isBase64 = Boolean(base64Data);
     const dataToWrite = isBase64 ? base64Data : textData;
 
-    const { cacheUri, docUri, savedFilename, savedToDocuments } = await saveNativeFile({
+    // 1. Try saving directly to public Downloads/Kharcha Book via MediaStore (Android 7–16)
+    let savedToDownloads = false;
+    let savedFilename = filename;
+    let savedUri = null;
+    try {
+      const dlRes = await FileDownload.saveToDownloads({
+        filename,
+        data: normalizeWriteData(dataToWrite, isBase64),
+        isBase64,
+        mimeType
+      });
+      if (dlRes?.success) {
+        savedToDownloads = true;
+        savedFilename = dlRes.savedFilename || filename;
+        savedUri = dlRes.uri || null;
+      }
+    } catch (dlErr) {
+      console.warn("MediaStore saveToDownloads failed in exportAndSaveFile:", dlErr);
+    }
+
+    // 2. Also write to Cache so the native Share sheet can share/export the file directly
+    const cacheUri = await saveToCacheOnly({
       filename,
       data: dataToWrite,
       isBase64,
@@ -408,12 +442,13 @@ export async function exportAndSaveFile({
       }
     }
 
-    if (!savedToDocuments && (canceled || shareError)) {
+    if (!savedToDownloads && (canceled || shareError)) {
       return {
         success: false,
         uri: cacheUri,
         savedFilename,
         savedToDocuments: false,
+        savedToDownloads: false,
         canceled,
         error: shareError,
         platform: "android"
@@ -422,9 +457,10 @@ export async function exportAndSaveFile({
 
     return {
       success: true,
-      uri: docUri || cacheUri,
+      uri: savedUri || cacheUri,
       savedFilename,
-      savedToDocuments,
+      savedToDocuments: savedToDownloads,
+      savedToDownloads,
       canceled,
       platform: "android"
     };
