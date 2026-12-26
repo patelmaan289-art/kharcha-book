@@ -51,7 +51,7 @@ try {
 }
 
 const APP_NAME = "Kharcha Book";
-const APP_VERSION = "2.1.3";
+const APP_VERSION = "2.1.4";
 const STORAGE_KEY = "kharcha-book-data-v1";
 
 const DEFAULT_EXPENSE_CATS = [
@@ -666,7 +666,7 @@ function App() {
     return {
       configured: updateService.isConfigured(),
       isNative: updateService.isNativeAndroid(),
-      installed: { packageName: "com.vault.expense", versionCode: 6, versionName: APP_VERSION },
+      installed: { packageName: "com.vault.expense", versionCode: 7, versionName: APP_VERSION },
       lastCheckedAt: cached?.lastCheckedAt || null,
       manifest: cached?.manifest || null,
       updateAvailable: false,
@@ -746,7 +746,7 @@ function App() {
     const res = await updateService.checkForUpdates({
       force,
       fallbackVersionName: APP_VERSION,
-      fallbackVersionCode: 6
+      fallbackVersionCode: 7
     });
     setUpdateState(s => ({
       ...s,
@@ -1156,7 +1156,7 @@ function App() {
       if (result.platform === "android") {
         notify(
           result.savedToDocuments
-            ? `Backup saved to Downloads/Kharcha Book/${result.savedFilename || filename}`
+            ? `Backup saved to Files → Downloads/${result.savedFilename || filename}`
             : "Backup ready to save or share!"
         );
       } else {
@@ -1192,7 +1192,7 @@ function App() {
       if (result.platform === "android") {
         notify(
           result.savedToDocuments
-            ? `CSV saved to Downloads/Kharcha Book/${result.savedFilename || filename}`
+            ? `CSV saved to Files → Downloads/${result.savedFilename || filename}`
             : "CSV ready to save or share!"
         );
       } else {

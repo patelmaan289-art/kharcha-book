@@ -22,8 +22,6 @@ import java.nio.charset.StandardCharsets;
 @CapacitorPlugin(name = "FileDownload")
 public class FileDownloadPlugin extends Plugin {
 
-    private static final String SUBFOLDER = "Kharcha Book";
-
     @PluginMethod
     public void saveToDownloads(PluginCall call) {
         String rawName = call.getString("filename", "kharcha-book-file");
@@ -57,11 +55,10 @@ public class FileDownloadPlugin extends Plugin {
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                // Android 10–16 (API 29–36): MediaStore.Downloads works with zero storage permissions
-                // and immediately indexes files in the user's Downloads/Kharcha Book folder.
-                JSObject res = saveViaMediaStore(getContext(), safeName, mimeType, bytes, Environment.DIRECTORY_DOWNLOADS + "/" + SUBFOLDER);
+                // Android 10–16 (API 29–36): Save directly inside public Downloads/ folder
+                // (trailing "/" required by some OEM MediaStore implementations like Samsung OneUI).
+                JSObject res = saveViaMediaStore(getContext(), safeName, mimeType, bytes, Environment.DIRECTORY_DOWNLOADS + "/");
                 if (res == null) {
-                    // Fallback to root Downloads folder if an OEM ROM rejects a subfolder
                     res = saveViaMediaStore(getContext(), safeName, mimeType, bytes, Environment.DIRECTORY_DOWNLOADS);
                 }
                 if (res == null) {
@@ -70,13 +67,13 @@ public class FileDownloadPlugin extends Plugin {
                 }
                 call.resolve(res);
             } else {
-                // Android 7–9 (API 24–28): Legacy public Downloads folder + MediaScanner index
+                // Android 7–9 (API 24–28): Save directly inside public Downloads/ folder + MediaScanner index
                 File baseDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                File targetDir = new File(baseDir, SUBFOLDER);
-                if (!targetDir.exists() && !targetDir.mkdirs()) {
-                    targetDir = baseDir;
+                if (!baseDir.exists() && !baseDir.mkdirs()) {
+                    call.reject("Unable to access Downloads folder.");
+                    return;
                 }
-                File outFile = getUniqueFile(targetDir, safeName);
+                File outFile = getUniqueFile(baseDir, safeName);
                 try (FileOutputStream fos = new FileOutputStream(outFile)) {
                     fos.write(bytes);
                     fos.flush();
@@ -87,13 +84,10 @@ public class FileDownloadPlugin extends Plugin {
                     new String[] { mimeType },
                     null
                 );
-                String relativeLocation = targetDir.equals(baseDir)
-                    ? "Downloads/" + outFile.getName()
-                    : "Downloads/" + SUBFOLDER + "/" + outFile.getName();
                 JSObject res = new JSObject();
                 res.put("success", true);
                 res.put("savedFilename", outFile.getName());
-                res.put("location", relativeLocation);
+                res.put("location", "Downloads/" + outFile.getName());
                 res.put("uri", Uri.fromFile(outFile).toString());
                 call.resolve(res);
             }
@@ -140,7 +134,7 @@ public class FileDownloadPlugin extends Plugin {
             JSObject res = new JSObject();
             res.put("success", true);
             res.put("savedFilename", savedName);
-            res.put("location", relativePath + "/" + savedName);
+            res.put("location", "Downloads/" + savedName);
             res.put("uri", itemUri.toString());
             return res;
         } catch (Exception e) {

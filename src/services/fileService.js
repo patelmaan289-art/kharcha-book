@@ -172,14 +172,14 @@ export async function savePDFFile({ filename, base64Data, blob }) {
           mimeType: "application/pdf"
         });
         if (dlRes?.success) {
-          const location = dlRes.location || `Download/Kharcha Book/${dlRes.savedFilename || filename}`;
+          const savedName = dlRes.savedFilename || filename;
           return {
             success: true,
             savedToDownloads: true,
-            savedFilename: dlRes.savedFilename || filename,
+            savedFilename: savedName,
             platform: "android",
             uri: dlRes.uri || null,
-            message: `Saved to ${location}`
+            message: `Saved to Files → Downloads/${savedName}`
           };
         }
       } catch (dlErr) {
