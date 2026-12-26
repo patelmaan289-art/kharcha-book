@@ -27,6 +27,15 @@ android {
             }
         }
     }
+    flavorDimensions "distribution"
+    productFlavors {
+        direct {
+            dimension "distribution"
+        }
+        play {
+            dimension "distribution"
+        }
+    }
     buildTypes {
         release {
             if (System.getenv("RELEASE_STORE_FILE")) {

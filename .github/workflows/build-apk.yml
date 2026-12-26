@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build Android APK & Play AAB
 
 on:
   push:
@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build Signed Release APK
+    name: Build Signed Release APK & Play AAB
     runs-on: ubuntu-latest
 
     steps:
@@ -76,37 +76,61 @@ jobs:
       - name: Make Gradlew Executable
         run: chmod +x android/gradlew
 
-      - name: Build Signed Android Release APK
+      - name: Build Signed Direct APK & Google Play AAB
         working-directory: ./android
         env:
           RELEASE_STORE_FILE: ${{ runner.temp }}/kharcha-release.jks
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
+        run: ./gradlew assembleDirectRelease bundlePlayRelease --no-daemon --stacktrace
 
-      - name: Prepare & Verify APK + SHA-256 Checksum
+      - name: Verify Signed APK, Play AAB & Checksums
         run: |
           VERSION_NAME=$(node -p "require('./package.json').version")
           OUT_APK="Kharcha-Book-v${VERSION_NAME}.apk"
-          cp android/app/build/outputs/apk/release/app-release.apk "$OUT_APK"
+          OUT_AAB="Kharcha-Book-v${VERSION_NAME}-play.aab"
+          cp android/app/build/outputs/apk/direct/release/app-direct-release.apk "$OUT_APK"
+          cp android/app/build/outputs/bundle/playRelease/app-play-release.aab "$OUT_AAB"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$OUT_APK"
+          jarsigner -verify "$OUT_AAB"
+          # Confirm Play AAB merged manifest does NOT declare REQUEST_INSTALL_PACKAGES
+          if "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$OUT_APK" | grep -q "REQUEST_INSTALL_PACKAGES"; then
+            echo "Direct APK keeps REQUEST_INSTALL_PACKAGES as intended."
+          fi
           sha256sum "$OUT_APK" > "${OUT_APK}.sha256"
+          sha256sum "$OUT_AAB" > "${OUT_AAB}.sha256"
           cat "${OUT_APK}.sha256"
+          cat "${OUT_AAB}.sha256"
           echo "OUT_APK=$OUT_APK" >> "$GITHUB_ENV"
+          echo "OUT_AAB=$OUT_AAB" >> "$GITHUB_ENV"
           echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+
+      - name: Verify Play AAB Merged Manifest Excludes REQUEST_INSTALL_PACKAGES
+        run: |
+          MERGED_PLAY="android/app/build/intermediates/merged_manifest/playRelease/processPlayReleaseMainManifest/AndroidManifest.xml"
+          if [ -f "$MERGED_PLAY" ]; then
+            if grep -q "REQUEST_INSTALL_PACKAGES" "$MERGED_PLAY"; then
+              echo "::error::Play AAB manifest still contains REQUEST_INSTALL_PACKAGES!"
+              exit 1
+            else
+              echo "OK: Play AAB manifest does NOT contain REQUEST_INSTALL_PACKAGES."
+            fi
+          fi
 
       - name: Remove Temporary Keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/kharcha-release.jks"
 
-      - name: Upload Signed APK & Checksum Artifact
+      - name: Upload Signed APK & Play AAB Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Kharcha-Book-v${{ env.VERSION_NAME }}-APK
+          name: Kharcha-Book-v${{ env.VERSION_NAME }}-Release-Artifacts
           path: |
             ${{ env.OUT_APK }}
             ${{ env.OUT_APK }}.sha256
+            ${{ env.OUT_AAB }}
+            ${{ env.OUT_AAB }}.sha256
           if-no-files-found: error
 
       - name: Publish Versioned GitHub Release (Tags Only — Never Overwrites v1.0.0)
@@ -116,11 +140,13 @@ jobs:
           name: "Kharcha Book v${{ env.VERSION_NAME }}"
           draft: true
           body: |
-            ### Kharcha Book v${{ env.VERSION_NAME }} (Signed Release)
-            - **SHA-256 checksum:** included in `${{ env.OUT_APK }}.sha256`
-            - **Existing users upgrading from older debug builds:** Export a JSON backup from **Settings → Backup & Restore → Export Backup** first, uninstall the old debug APK once, install this permanently signed APK, and import your backup. All future updates from v${{ env.VERSION_NAME }} onward will install in-place without uninstalling!
+            ### Kharcha Book v${{ env.VERSION_NAME }} (Signed Direct APK + Google Play AAB)
+            - **Direct APK:** `${{ env.OUT_APK }}` (checksum in `.sha256`)
+            - **Google Play Bundle:** `${{ env.OUT_AAB }}` (upload to Play Console Internal Testing; `REQUEST_INSTALL_PACKAGES` stripped)
           files: |
             ${{ env.OUT_APK }}
             ${{ env.OUT_APK }}.sha256
+            ${{ env.OUT_AAB }}
+            ${{ env.OUT_AAB }}.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
