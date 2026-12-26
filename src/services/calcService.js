@@ -149,7 +149,7 @@ export function parseAndEvaluateAmount(inputStr) {
     .replace(/−/g, "-")
     .replace(/,/g, "")
     .trim();
-  const isIncomplete = /[+\-*\/%−]$/.test(normalizedForCheck);
+  const isIncomplete = /[+\-*\/−]$/.test(normalizedForCheck);
 
   try {
     const result = evaluateSafeExpression(str);
@@ -202,8 +202,8 @@ export function evaluateSafeExpression(expr) {
     cleaned += ")".repeat(openCount - closeCount);
   }
 
-  // If ends with an operator, trim trailing operator for live evaluation
-  cleaned = cleaned.replace(/[+\-*\/%]+$/, "").trim();
+  // If ends with a binary operator, trim trailing operator for live evaluation (preserve postfix '%')
+  cleaned = cleaned.replace(/[+\-*\/]+$/, "").trim();
   if (!cleaned) return 0;
 
   // Handle implicit multiplication: e.g. 5(3) -> 5*(3) or (2)(3) -> (2)*(3)

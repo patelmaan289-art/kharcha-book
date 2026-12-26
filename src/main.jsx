@@ -31,6 +31,12 @@ import {
   downloadWebBlob
 } from "./services/fileService";
 import { evaluateSafeExpression, parseAndEvaluateAmount, hasMathOperators, handleKeypadInput } from "./services/calcService";
+import {
+  CURRENT_SCHEMA_VERSION,
+  buildCsvContent,
+  validateAndSanitizeData,
+  createSafeStorageService
+} from "./services/dataService";
 import { authService } from "./services/authService";
 import { updateService } from "./services/updateService";
 import AuthSection from "./components/AuthSection";
@@ -252,217 +258,30 @@ function getTxSignature(t) {
 }
 
 function validateAndSanitizeBackup(json) {
-  if (!json || typeof json !== "object" || Array.isArray(json)) {
-    throw new Error("Invalid backup: root must be a JSON object");
-  }
-
-  // Sanitize user profile
-  const rawUser = json.user || {};
-  const user = {
-    name: sanitizeString(rawUser.name, "Administrator", 50),
-    role: "Administrator",
-    onboarded: Boolean(rawUser.onboarded ?? true),
-    createdAt: isValidDateString(rawUser.createdAt) ? rawUser.createdAt : today()
-  };
-
-  // Sanitize categories
-  let categories = Array.isArray(json.categories) ? json.categories : [...DEFAULT_EXPENSE_CATS, ...DEFAULT_INCOME_CATS];
-  categories = categories.map(c => {
-    if (typeof c === "string") {
-      return { name: sanitizeString(c, "Other", 40), color: "#6b7280", type: "expense" };
-    }
-    return {
-      name: sanitizeString(c.name, "Other", 40),
-      color: sanitizeString(c.color, "#6b7280", 20),
-      type: c.type === "income" ? "income" : "expense"
-    };
+  return validateAndSanitizeData(json, {
+    defaultExpenseCats: DEFAULT_EXPENSE_CATS,
+    defaultIncomeCats: DEFAULT_INCOME_CATS,
+    currencies: CURRENCIES,
+    appVersion: APP_VERSION,
+    uidFn: uid,
+    todayFn: today,
+    calcNextDueDate: calculateNextDueDate,
+    dedupeBySignature: false
   });
-
-  // Sanitize transactions & remove internal duplicates within the backup itself
-  const rawTx = Array.isArray(json.transactions) ? json.transactions : [];
-  const transactions = [];
-  const seenSignatures = new Set();
-  const seenIds = new Set();
-
-  for (const t of rawTx) {
-    if (!t || typeof t !== "object") continue;
-    const amount = sanitizeNumber(t.amount, 0, 0.01, 1e12);
-    if (amount <= 0) continue;
-
-    const date = isValidDateString(t.date) ? t.date : today();
-    const type = t.type === "income" ? "income" : "expense";
-    const category = sanitizeString(t.category, type === "expense" ? "Other" : "Salary", 40);
-    const description = sanitizeString(t.description, "", 200);
-    const notes = sanitizeString(t.notes, "", 500);
-    const method = sanitizeString(t.method || t.paymentMethod, "Cash", 30);
-    const time = sanitizeString(t.time, "", 10);
-    const receipt = typeof t.receipt === "string" && t.receipt.startsWith("data:image/") ? t.receipt : "";
-
-    let id = sanitizeString(t.id, uid(), 50);
-    if (seenIds.has(id)) {
-      id = uid();
-    }
-    seenIds.add(id);
-
-    const sig = `${date}_${time}_${amount}_${type}_${category}_${description}`;
-    if (!seenSignatures.has(sig)) {
-      seenSignatures.add(sig);
-      transactions.push({
-        id,
-        type,
-        amount,
-        category,
-        date,
-        time,
-        method,
-        description,
-        notes,
-        receipt,
-        recurring: Boolean(t.recurring)
-      });
-    }
-  }
-
-  // Sanitize budgets
-  const rawBudgets = Array.isArray(json.budgets) ? json.budgets : [];
-  const budgets = rawBudgets
-    .filter(b => b && typeof b === "object" && sanitizeNumber(b.amount, 0, 1) > 0)
-    .map(b => ({
-      id: sanitizeString(b.id, uid(), 50),
-      category: sanitizeString(b.category, "Food", 40),
-      amount: sanitizeNumber(b.amount, 1000, 1),
-      month: sanitizeString(b.month, today().slice(0, 7), 10)
-    }));
-
-  // Sanitize goals
-  const rawGoals = Array.isArray(json.goals) ? json.goals : [];
-  const goals = rawGoals
-    .filter(g => g && typeof g === "object" && sanitizeNumber(g.target, 0, 1) > 0)
-    .map(g => ({
-      id: sanitizeString(g.id, uid(), 50),
-      name: sanitizeString(g.name, "Savings Goal", 50),
-      target: sanitizeNumber(g.target, 10000, 1),
-      saved: sanitizeNumber(g.saved, 0, 0)
-    }));
-
-  // Sanitize savings (strict non-negative number)
-  const savings = sanitizeNumber(json.savings, 0, 0);
-
-  // Sanitize debts
-  const rawDebts = Array.isArray(json.debts) ? json.debts : [];
-  const debts = rawDebts
-    .filter(d => d && typeof d === "object" && sanitizeNumber(d.amount, 0, 0.01) > 0)
-    .map(d => ({
-      id: sanitizeString(d.id, uid(), 50),
-      person: sanitizeString(d.person, "Friend", 50),
-      type: d.type === "borrowed" ? "borrowed" : "lent",
-      amount: sanitizeNumber(d.amount, 0, 0.01),
-      dueDate: isValidDateString(d.dueDate) ? d.dueDate : today(),
-      notes: sanitizeString(d.notes, "", 200),
-      settled: Boolean(d.settled),
-      createdAt: isValidDateString(d.createdAt) ? d.createdAt : today()
-    }));
-
-  // Sanitize recurring subscriptions
-  const rawRecurring = Array.isArray(json.recurring) ? json.recurring : [];
-  const recurring = rawRecurring
-    .filter(r => r && typeof r === "object" && sanitizeNumber(r.amount, 0, 0.01) > 0)
-    .map(r => {
-      const isExplicitIncome = r.type === "income" && (
-        (r.name && /salary|freelance|allowance|dividend|interest|stipend/i.test(r.name)) ||
-        (r.category && /salary|income|investment/i.test(r.category))
-      );
-      const finalType = isExplicitIncome ? "income" : "expense";
-      const freq = sanitizeString(r.frequency, "Monthly", 20);
-      const start = isValidDateString(r.startDate) ? r.startDate : today();
-      const next = isValidDateString(r.nextDueDate) ? r.nextDueDate : calculateNextDueDate(start, freq);
-
-      return {
-        id: sanitizeString(r.id, uid(), 50),
-        type: finalType,
-        name: sanitizeString(r.name, finalType === "expense" ? "Subscription" : "Income Source", 50),
-        amount: sanitizeNumber(r.amount, 0, 0.01),
-        category: sanitizeString(r.category, finalType === "expense" ? "Entertainment" : "Salary", 40),
-        method: sanitizeString(r.method, "UPI", 30),
-        frequency: freq,
-        startDate: start,
-        nextDueDate: next,
-        active: r.active !== false,
-        recurring: true
-      };
-    });
-
-  // Sanitize settings
-  const rawSettings = json.settings || {};
-  const settings = {
-    dark: Boolean(rawSettings.dark),
-    currency: CURRENCIES.some(c => c.code === rawSettings.currency) ? rawSettings.currency : "INR",
-    appLock: Boolean(rawSettings.appLock),
-    lastBackup: rawSettings.lastBackup ? String(rawSettings.lastBackup).slice(0, 30) : null
-  };
-
-  return {
-    user,
-    transactions,
-    categories,
-    budgets,
-    goals,
-    savings,
-    debts,
-    recurring,
-    settings,
-    appVersion: json.appVersion || APP_VERSION,
-    exportedAt: json.exportedAt || null
-  };
 }
 
 // ----------------------------------------------------
-// STORAGE SERVICE & ABSTRACTION
+// STORAGE SERVICE & ABSTRACTION (SAFE MIGRATIONS + LOCK ON CORRUPT LOAD)
 // ----------------------------------------------------
-const storageService = {
-  load() {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem("expence-manager-data-v1");
-      if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object") return null;
-      return validateAndSanitizeBackup(parsed);
-    } catch {
-      return null;
-    }
-  },
-  save(data) {
-    if (!data || typeof data !== "object") return;
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    } catch (e) {
-      if (e && (e.name === "QuotaExceededError" || e.code === 22 || e.code === 1014)) {
-        console.warn("Storage quota limit reached.");
-      }
-    }
-  },
-  createSafetyBackup(data) {
-    if (!data || typeof data !== "object") return false;
-    try {
-      const safetyKey = `kharcha-book-safety-${Date.now()}`;
-      localStorage.setItem(safetyKey, JSON.stringify(data));
-      // Keep at most 2 safety backups to prevent quota overflow
-      const keys = Object.keys(localStorage).filter(k => k.startsWith("kharcha-book-safety-")).sort();
-      while (keys.length > 2) {
-        localStorage.removeItem(keys.shift());
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  },
-  clear() {
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-      localStorage.removeItem("expence-manager-data-v1");
-    } catch {}
-  }
-};
+const storageService = createSafeStorageService(window.localStorage, {
+  defaultExpenseCats: DEFAULT_EXPENSE_CATS,
+  defaultIncomeCats: DEFAULT_INCOME_CATS,
+  currencies: CURRENCIES,
+  appVersion: APP_VERSION,
+  uidFn: uid,
+  todayFn: today,
+  calcNextDueDate: calculateNextDueDate
+});
 
 // Image compressor for lightweight receipt storage
 function compressImage(file, maxWidth = 900, maxHeight = 900, quality = 0.7) {
@@ -874,9 +693,12 @@ function App() {
   const userName = data.user?.name || "Maan Patel";
   const userInitials = getInitials(userName);
 
-  // Sync to local storage
+  // Sync to local storage (never overwrites locked corrupt storage; alerts on quota full)
   useEffect(() => {
-    storageService.save(data);
+    const res = storageService.save(data);
+    if (!res?.ok && res?.error === "quota") {
+      notify("Storage full! Export a JSON backup or remove old receipt photos.");
+    }
   }, [data]);
 
   // Dark mode & status bar
@@ -1292,6 +1114,7 @@ function App() {
     storageService.createSafetyBackup(data);
 
     setData({
+      schemaVersion: CURRENT_SCHEMA_VERSION,
       user: sanitized.user,
       transactions: sanitized.transactions,
       categories: sanitized.categories,
@@ -1305,6 +1128,11 @@ function App() {
         lastBackup: today()
       }
     });
+    // Explicitly unlock if user intentionally restored over a locked corrupt database
+    storageService.save(
+      { ...sanitized, settings: { ...sanitized.settings, lastBackup: today() } },
+      { forceUnlock: true }
+    );
 
     setRestoreCandidate(null);
     notify("Kharcha Book restored successfully with safety snapshot created.");
@@ -1335,7 +1163,8 @@ function App() {
     try {
       const backupData = {
         app: APP_NAME,
-        backupVersion: 1,
+        backupVersion: 2,
+        schemaVersion: CURRENT_SCHEMA_VERSION,
         exportedAt: new Date().toISOString(),
         appVersion: APP_VERSION,
         user: data.user,
@@ -1385,26 +1214,10 @@ function App() {
     }
   };
 
-  // Export CSV (Native Android Filesystem & Share Sheet support)
+  // Export CSV (Formula-injection safe, UTF-8 BOM, Native Android Filesystem & Share Sheet support)
   const exportCSV = async () => {
     try {
-      const rows = [
-        ["Date", "Time", "Type", "Amount", "Category", "Payment Method", "Description", "Notes", "Has Receipt"],
-        ...tx.map(x => [
-          x.date,
-          x.time || "",
-          x.type,
-          x.amount,
-          x.category,
-          x.method,
-          x.description || "",
-          x.notes || "",
-          x.receipt ? "Yes" : "No"
-        ])
-      ];
-      const csvBody = rows.map(r => r.map(v => `"${String(v ?? "").replaceAll('"', '""')}"`).join(",")).join("\n");
-      // Add UTF-8 BOM so Excel/Google Sheets correctly render Indian Rupee symbols and special characters
-      const csvContent = "\uFEFF" + csvBody;
+      const csvContent = buildCsvContent(tx);
       const filename = `Kharcha-Book-Transactions-${today().slice(0, 7)}.csv`;
 
       const result = await exportAndSaveFile({
@@ -1594,6 +1407,24 @@ function App() {
         </header>
 
         <section className="content">
+          {/* Non-destructive data recovery warning if local storage could not be parsed */}
+          {storageService.isLocked() && (
+            <div className="alert-banner danger" role="alert">
+              <div className="alert-content">
+                <Icons.ShieldAlert size={22} />
+                <div>
+                  <b>Data Protection Active — Existing Data Was NOT Overwritten</b>
+                  <small>
+                    Stored data could not be read safely ({storageService.getRecoveryInfo().error || "parse error"}). Your original raw data is preserved. Please restore a backup from Settings before making changes.
+                  </small>
+                </div>
+              </div>
+              <button className="primary" style={{ padding: "6px 14px", fontSize: "12px", minHeight: "36px" }} onClick={() => setPage("settings")}>
+                Open Settings
+              </button>
+            </div>
+          )}
+
           {/* Overspending Alerts */}
           {budgetAlerts.length > 0 && page === "dashboard" && (
             <div className="alert-banner warning">
@@ -3050,6 +2881,7 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
         transactions: tx,
         budgets: data.budgets,
         goals: data.goals,
+        savings: monthSavings,
         currencyCode,
         logoBase64
       });
@@ -3068,17 +2900,24 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
         blobUrl = URL.createObjectURL(blob);
       } catch (e) {}
 
-      setGeneratedResult({
-        doc,
-        base64Data,
-        blobUrl,
-        filename,
-        monthName,
-        income: monthIncome,
-        expense: monthExpense,
-        savings: monthSavings,
-        transactions: monthTransactions,
-        catBreakdown
+      setGeneratedResult(prev => {
+        if (prev?.blobUrl) {
+          try {
+            URL.revokeObjectURL(prev.blobUrl);
+          } catch {}
+        }
+        return {
+          doc,
+          base64Data,
+          blobUrl,
+          filename,
+          monthName,
+          income: monthIncome,
+          expense: monthExpense,
+          savings: monthSavings,
+          transactions: monthTransactions,
+          catBreakdown
+        };
       });
 
       notify(`PDF Report for ${monthName} generated!`);
@@ -3089,6 +2928,17 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
       setIsGenerating(false);
     }
   };
+
+  // Revoke any active PDF object URL when leaving Reports view to avoid memory leaks
+  useEffect(() => {
+    return () => {
+      if (generatedResult?.blobUrl) {
+        try {
+          URL.revokeObjectURL(generatedResult.blobUrl);
+        } catch {}
+      }
+    };
+  }, [generatedResult?.blobUrl]);
 
   const handleDownload = async () => {
     if (!generatedResult) return;
