@@ -37,9 +37,7 @@ import {
   validateAndSanitizeData,
   createSafeStorageService
 } from "./services/dataService";
-import { authService } from "./services/authService";
 import { updateService } from "./services/updateService";
-import AuthSection from "./components/AuthSection";
 import { UpdateSection, UpdateModal } from "./components/UpdateSection";
 import "./styles.css";
 
@@ -53,7 +51,7 @@ try {
 }
 
 const APP_NAME = "Kharcha Book";
-const APP_VERSION = "2.1.2";
+const APP_VERSION = "2.1.3";
 const STORAGE_KEY = "kharcha-book-data-v1";
 
 const DEFAULT_EXPENSE_CATS = [
@@ -662,15 +660,13 @@ function App() {
   const [showAddQuickModal, setShowAddQuickModal] = useState(false);
   const [restoreCandidate, setRestoreCandidate] = useState(null);
   const [showResetModal, setShowResetModal] = useState(false);
-  const [authUser, setAuthUser] = useState(null);
-  const [authRecoveryMode, setAuthRecoveryMode] = useState(false);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [updateState, setUpdateState] = useState(() => {
     const cached = updateService.getCachedState();
     return {
       configured: updateService.isConfigured(),
       isNative: updateService.isNativeAndroid(),
-      installed: { packageName: "com.vault.expense", versionCode: 5, versionName: APP_VERSION },
+      installed: { packageName: "com.vault.expense", versionCode: 6, versionName: APP_VERSION },
       lastCheckedAt: cached?.lastCheckedAt || null,
       manifest: cached?.manifest || null,
       updateAvailable: false,
@@ -744,55 +740,13 @@ function App() {
     }
   }, [page, editing, selectedReceipt, drawerOpen, showMoreMenu, showAddQuickModal, showEditProfile, restoreCandidate, showResetModal, showUpdateModal]);
 
-  // Optional Supabase Authentication session listener (isolated from local financial data)
-  useEffect(() => {
-    let active = true;
-    authService.getSession().then(({ user }) => {
-      if (active) setAuthUser(user || null);
-    });
-    const unsubscribe = authService.subscribe(({ event, user }) => {
-      if (!active) return;
-      setAuthUser(user || null);
-      if (event === "PASSWORD_RECOVERY") {
-        setAuthRecoveryMode(true);
-        setPage("settings");
-      }
-    });
-
-    let appUrlListener = null;
-    if (Capacitor.isNativePlatform()) {
-      appUrlListener = CapApp.addListener("appUrlOpen", async ({ url }) => {
-        const res = await authService.handleOAuthCallback(url);
-        if (!active || !res?.handled) return;
-        if (res.success) {
-          if (res.user) setAuthUser(res.user);
-          if (res.isRecovery) {
-            setAuthRecoveryMode(true);
-            setPage("settings");
-          }
-          notify(res.message || "Signed in!");
-        } else if (res.error) {
-          notify(res.error);
-        }
-      });
-    }
-
-    return () => {
-      active = false;
-      unsubscribe();
-      if (appUrlListener) {
-        appUrlListener.then(h => h.remove()).catch(() => {});
-      }
-    };
-  }, []);
-
   // Centralized APK update check handler
   const runUpdateCheck = async ({ force = false, autoOpen = false } = {}) => {
     setUpdateState(s => ({ ...s, checking: true, error: "" }));
     const res = await updateService.checkForUpdates({
       force,
       fallbackVersionName: APP_VERSION,
-      fallbackVersionCode: 5
+      fallbackVersionCode: 6
     });
     setUpdateState(s => ({
       ...s,
@@ -1541,9 +1495,6 @@ function App() {
               onOpenResetModal={() => setShowResetModal(true)}
               notify={notify}
               onEditProfile={() => setShowEditProfile(true)}
-              authUser={authUser}
-              authRecoveryMode={authRecoveryMode}
-              onClearAuthRecovery={() => setAuthRecoveryMode(false)}
               updateState={updateState}
               onCheckUpdates={async () => {
                 const res = await runUpdateCheck({ force: true, autoOpen: false });
@@ -4930,9 +4881,6 @@ function Settings({
   onOpenResetModal,
   notify,
   onEditProfile,
-  authUser,
-  authRecoveryMode,
-  onClearAuthRecovery,
   updateState,
   onCheckUpdates,
   onOpenUpdateModal,
@@ -5088,14 +5036,6 @@ function Settings({
           🔒 <b>Your financial data stays on this device.</b> No cloud, no external servers, no tracking.
         </p>
       </Card>
-
-      {/* Optional Supabase Online Account */}
-      <AuthSection
-        sessionUser={authUser}
-        recoveryMode={authRecoveryMode}
-        onClearRecovery={onClearAuthRecovery}
-        notify={notify}
-      />
 
       {/* Centralized APK Update System */}
       <UpdateSection
