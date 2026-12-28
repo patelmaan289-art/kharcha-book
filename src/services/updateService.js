@@ -177,7 +177,7 @@ export const updateService = {
     return readUpdateCache();
   },
 
-  async getInstalledAppInfo(fallbackVersionName = "2.1.4", fallbackVersionCode = 7) {
+  async getInstalledAppInfo(fallbackVersionName = "2.1.5", fallbackVersionCode = 8) {
     if (this.isNativeAndroid()) {
       try {
         const info = await AppUpdater.getAppInfo();
@@ -195,7 +195,7 @@ export const updateService = {
     };
   },
 
-  async checkForUpdates({ force = false, fallbackVersionName = "2.1.4", fallbackVersionCode = 7 } = {}) {
+  async checkForUpdates({ force = false, fallbackVersionName = "2.1.5", fallbackVersionCode = 8 } = {}) {
     const installed = await this.getInstalledAppInfo(fallbackVersionName, fallbackVersionCode);
     const cache = readUpdateCache();
     const now = Date.now();

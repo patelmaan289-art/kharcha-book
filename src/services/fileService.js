@@ -163,7 +163,8 @@ export async function savePDFFile({ filename, base64Data, blob }) {
         return { success: false, platform: "android", error: "PDF data is empty." };
       }
 
-      // 1. Primary path (Android 7–16): Save directly to public Downloads/Kharcha Book via MediaStore
+      // 1. Primary path (Android 7–16): Save directly to phone Internal Storage → Downloads/
+      let directError = null;
       try {
         const dlRes = await FileDownload.saveToDownloads({
           filename,
@@ -179,41 +180,48 @@ export async function savePDFFile({ filename, base64Data, blob }) {
             savedFilename: savedName,
             platform: "android",
             uri: dlRes.uri || null,
-            message: `Saved to Files → Downloads/${savedName}`
+            message: `✓ Saved to Internal Storage → Downloads/${savedName}`
           };
         }
+        directError = dlRes?.error || "Direct Downloads save did not succeed.";
       } catch (dlErr) {
-        console.warn("MediaStore Downloads save failed, falling back to cache + save sheet:", dlErr);
+        directError = dlErr?.message || "Direct Downloads save failed.";
+        console.warn("MediaStore Downloads save failed, opening native Save dialog:", dlErr);
       }
 
-      // 2. Fallback: write to app Cache and open Android save/share sheet so user can pick a location
-      const cacheUri = await saveToCacheOnly({
-        filename,
-        data: cleanBase64,
-        isBase64: true
-      });
-
+      // 2. Fallback: Open native Android Save dialog (ACTION_CREATE_DOCUMENT) into Internal Storage.
+      //    Never fall back to Share.share() here so Download always saves directly to device storage.
       try {
-        await Share.share({
-          title: filename,
-          url: cacheUri,
-          dialogTitle: "Save PDF Report"
+        const pickerRes = await FileDownload.saveWithPicker({
+          filename,
+          data: cleanBase64,
+          isBase64: true,
+          mimeType: "application/pdf"
         });
-        return {
-          success: true,
-          savedToDownloads: false,
-          platform: "android",
-          uri: cacheUri,
-          message: "Choose a folder or app to save your PDF."
-        };
-      } catch (shareErr) {
-        if (isShareCanceledError(shareErr)) {
+        if (pickerRes?.canceled) {
           return { success: true, canceled: true, platform: "android" };
+        }
+        if (pickerRes?.success) {
+          const savedName = pickerRes.savedFilename || filename;
+          return {
+            success: true,
+            savedToDownloads: true,
+            savedFilename: savedName,
+            platform: "android",
+            uri: pickerRes.uri || null,
+            message: `✓ Saved to Internal Storage: ${savedName}`
+          };
         }
         return {
           success: false,
           platform: "android",
-          error: shareErr.message || "Unable to save PDF on this device."
+          error: pickerRes?.error || directError || "Unable to save PDF to device storage."
+        };
+      } catch (pickerErr) {
+        return {
+          success: false,
+          platform: "android",
+          error: pickerErr?.message || directError || "Unable to save PDF to device storage."
         };
       }
     } catch (err) {

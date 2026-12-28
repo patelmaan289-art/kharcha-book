@@ -51,7 +51,7 @@ try {
 }
 
 const APP_NAME = "Kharcha Book";
-const APP_VERSION = "2.1.4";
+const APP_VERSION = "2.1.5";
 const STORAGE_KEY = "kharcha-book-data-v1";
 
 const DEFAULT_EXPENSE_CATS = [
@@ -666,7 +666,7 @@ function App() {
     return {
       configured: updateService.isConfigured(),
       isNative: updateService.isNativeAndroid(),
-      installed: { packageName: "com.vault.expense", versionCode: 7, versionName: APP_VERSION },
+      installed: { packageName: "com.vault.expense", versionCode: 8, versionName: APP_VERSION },
       lastCheckedAt: cached?.lastCheckedAt || null,
       manifest: cached?.manifest || null,
       updateAvailable: false,
@@ -746,7 +746,7 @@ function App() {
     const res = await updateService.checkForUpdates({
       force,
       fallbackVersionName: APP_VERSION,
-      fallbackVersionCode: 7
+      fallbackVersionCode: 8
     });
     setUpdateState(s => ({
       ...s,
