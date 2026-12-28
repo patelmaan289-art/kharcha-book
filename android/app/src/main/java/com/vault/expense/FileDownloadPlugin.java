@@ -243,7 +243,21 @@ public class FileDownloadPlugin extends Plugin {
 
     private byte[] decodePayload(String data, boolean isBase64) {
         if (isBase64) {
-            String clean = data.replaceFirst("^data:[^;]+;base64,", "").replaceAll("\\s+", "");
+            String clean = data.trim();
+            // Strip any data URI prefix, including jsPDF's "data:application/pdf;filename=generated.pdf;base64,"
+            int commaIdx = clean.indexOf(',');
+            if (clean.startsWith("data:") && commaIdx != -1) {
+                clean = clean.substring(commaIdx + 1);
+            } else {
+                clean = clean.replaceFirst("(?i)^data:[^,]*;base64,", "");
+            }
+            clean = clean.replaceAll("\\s+", "").replace('-', '+').replace('_', '/');
+            int rem = clean.length() % 4;
+            if (rem == 2) {
+                clean += "==";
+            } else if (rem == 3) {
+                clean += "=";
+            }
             return Base64.decode(clean, Base64.DEFAULT);
         }
         return data.getBytes(StandardCharsets.UTF_8);

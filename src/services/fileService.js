@@ -5,11 +5,26 @@ import { Share } from "@capacitor/share";
 const FileDownload = registerPlugin("FileDownload");
 
 /**
+ * Strips any data URI prefix (including jsPDF's ";filename=generated.pdf;base64,")
+ * and whitespace so native/JS base64 decoders receive pure base64 content.
+ */
+export function cleanBase64Data(raw) {
+  let clean = String(raw ?? "").trim();
+  const commaIdx = clean.indexOf(",");
+  if (/^data:/i.test(clean) && commaIdx !== -1) {
+    clean = clean.slice(commaIdx + 1);
+  } else {
+    clean = clean.replace(/^data:[^,]*;base64,/i, "");
+  }
+  return clean.replace(/\s+/g, "").trim();
+}
+
+/**
  * Converts a base64 string to a valid Blob with the given MIME type
  */
 export function createBlobFromBase64(base64Data, mimeType = "application/octet-stream") {
   try {
-    const cleanBase64 = (base64Data || "").replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "").trim();
+    const cleanBase64 = cleanBase64Data(base64Data);
     const byteCharacters = atob(cleanBase64);
     const byteNumbers = new Array(byteCharacters.length);
     for (let i = 0; i < byteCharacters.length; i++) {
@@ -60,7 +75,7 @@ export function downloadWebBlob(blob, filename) {
  */
 function normalizeWriteData(data, isBase64 = true) {
   return isBase64 && typeof data === "string"
-    ? data.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "").trim()
+    ? cleanBase64Data(data)
     : String(data ?? "");
 }
 
@@ -255,7 +270,7 @@ export async function sharePDFFile({ filename, base64Data, blob, title, text }) 
 
   if (isNative) {
     try {
-      const cleanBase64 = (base64Data || "").replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "").trim();
+      const cleanBase64 = cleanBase64Data(base64Data);
       if (!cleanBase64) {
         return { success: false, platform: "android", error: "PDF data is empty." };
       }
@@ -331,7 +346,7 @@ export async function openPDFFile({ filename, base64Data, blobUrl, blob }) {
 
   if (isNative) {
     try {
-      const cleanBase64 = (base64Data || "").replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "").trim();
+      const cleanBase64 = cleanBase64Data(base64Data);
       if (!cleanBase64) {
         return { success: false, platform: "android", error: "PDF data is empty." };
       }

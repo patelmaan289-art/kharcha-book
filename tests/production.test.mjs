@@ -19,6 +19,8 @@ import {
   evaluateSafeExpression,
   handleKeypadInput
 } from "../src/services/calcService.js";
+import { cleanBase64Data } from "../src/services/fileService.js";
+import { jsPDF } from "jspdf";
 
 function createMemoryStorage(initial = {}, { failQuota = false } = {}) {
   const map = new Map(Object.entries(initial));
@@ -319,4 +321,22 @@ test("restart after v1->v2 migration preserves all data and does not overwrite w
   assert.equal(loaded2.transactions.length, 1);
   assert.equal(loaded2.goals[0].contributions.length, 1);
   assert.equal(secondRun.isLocked(), false);
+});
+
+test("strips jsPDF data URI prefix including filename parameter before base64 decode", () => {
+  const doc = new jsPDF();
+  doc.text("Kharcha Book Report", 10, 10);
+  const rawUri = doc.output("datauristring");
+  assert.ok(rawUri.startsWith("data:application/pdf;filename=generated.pdf;base64,"));
+
+  const cleaned = cleanBase64Data(rawUri);
+  assert.ok(!cleaned.startsWith("data:"));
+  assert.ok(!cleaned.includes(";"));
+
+  const decoded = Buffer.from(cleaned, "base64");
+  assert.equal(decoded.subarray(0, 5).toString("latin1"), "%PDF-");
+
+  // Also handles simple data URIs, whitespace, and raw base64
+  assert.equal(cleanBase64Data("data:application/pdf;base64, JVBE\nRi0= "), "JVBERi0=");
+  assert.equal(cleanBase64Data("  JVBERi0=  "), "JVBERi0=");
 });

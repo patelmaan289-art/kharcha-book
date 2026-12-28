@@ -28,7 +28,8 @@ import {
   exportAndSaveFile,
   readTextFile,
   createPDFBlobFromBase64,
-  downloadWebBlob
+  downloadWebBlob,
+  cleanBase64Data
 } from "./services/fileService";
 import { evaluateSafeExpression, parseAndEvaluateAmount, hasMathOperators, handleKeypadInput } from "./services/calcService";
 import {
@@ -51,7 +52,7 @@ try {
 }
 
 const APP_NAME = "Kharcha Book";
-const APP_VERSION = "2.1.5";
+const APP_VERSION = "2.1.6";
 const STORAGE_KEY = "kharcha-book-data-v1";
 
 const DEFAULT_EXPENSE_CATS = [
@@ -666,7 +667,7 @@ function App() {
     return {
       configured: updateService.isConfigured(),
       isNative: updateService.isNativeAndroid(),
-      installed: { packageName: "com.vault.expense", versionCode: 8, versionName: APP_VERSION },
+      installed: { packageName: "com.vault.expense", versionCode: 9, versionName: APP_VERSION },
       lastCheckedAt: cached?.lastCheckedAt || null,
       manifest: cached?.manifest || null,
       updateAvailable: false,
@@ -746,7 +747,7 @@ function App() {
     const res = await updateService.checkForUpdates({
       force,
       fallbackVersionName: APP_VERSION,
-      fallbackVersionCode: 8
+      fallbackVersionCode: 9
     });
     setUpdateState(s => ({
       ...s,
@@ -2859,7 +2860,7 @@ function ReportsView({ tx, data, money, currencyCode, userName, notify }) {
       const filename = getPDFFilename(selectedMonth);
       const monthName = getMonthYearLabel(selectedMonth);
       const rawDataUri = doc.output("datauristring") || "";
-      const base64Data = rawDataUri.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "").trim();
+      const base64Data = cleanBase64Data(rawDataUri);
       if (!base64Data) {
         throw new Error("Generated PDF content is empty.");
       }
